@@ -1,0 +1,418 @@
+# services/ai_service.py
+import os
+import time
+import aiohttp
+from typing import Any, Dict, List, Optional, Tuple
+
+from utils.dynamic_reply import strip_thinking_tags
+
+
+class AIService:
+    """
+    Multi-Provider AI Service dengan Pipeline 3-Tier Dinamis (Selective Reasoning)
+    dan Circuit Breaker anti-lag untuk limit 429:
+
+    Mode Ringan (use_reasoning=False, timeout 8s):
+    1. Google-Gemma   (gemma-4-31b-it | tanpa thinkingConfig)
+    2. Groq-Primary   (qwen/qwen3.8-27b | reasoning_effort: low)
+    3. OpenRouter     (google/gemma-4-31b-it:free | data_collection: deny)
+
+    Mode Mendalam (use_reasoning=True, timeout 18s):
+    1. Google-Gemini  (gemini-3.5-flash-lite | thinkingLevel: medium, floor 2048)
+    2. Groq-Secondary (openai/gpt-oss-120b | reasoning_effort: medium, floor 2048)
+    3. OpenRouter     (google/gemma-4-31b-it:free | data_collection: deny)
+    """
+
+    def __init__(self, logger=None):
+        self.logger = logger
+
+        # API Keys (dengan penanganan variasi/typo variabel .env)
+        self.groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        self.gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.cerebras_key = (os.getenv("CEREBRAS_API_KEY") or os.getenv("CELEBRAS_API_KEY") or "").strip()
+        self.openrouter_key = (os.getenv("OPENROUTER_API_KEY") or os.getenv("OPEN_ROUTER_API_KEY") or "").strip()
+
+        # Model Identifiers Resmi
+        self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+        self.groq_fallback_model = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b").strip()
+        self.gemma_model = os.getenv("GEMMA_MODEL", "gemma-4-31b-it").strip()
+        self.gemini_main = os.getenv("GEMINI_MAIN_MODEL", "gemini-3.5-flash-lite").strip()
+        self.gemini_sub = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip()
+        self.cerebras_model = os.getenv("CEREBRAS_MODEL", "qwen-3.8-27b").strip()
+        self.openrouter_model = os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free").strip()
+
+        # Parameter Sampling Kalibrasi Anti-Halusinasi
+        try:
+            self.temperature = float(os.getenv("AI_TEMPERATURE", "0.6"))
+        except ValueError:
+            self.temperature = 0.6
+
+        # Fitur Circuit Breaker in-memory: {tier_name: cooldown_until_timestamp}
+        self._circuit_breakers: Dict[str, float] = {}
+
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    @property
+    def disabled_tiers(self) -> set[str]:
+        raw = os.getenv("DISABLED_TIERS", "").strip().lower()
+        if not raw:
+            return set()
+        return {t.strip() for t in raw.split(",") if t.strip()}
+
+    def _log_info(self, event_type: str, message: str, **kwargs):
+        if self.logger:
+            self.logger.info(event_type, message, **kwargs)
+        else:
+            print(f"[INFO] [{event_type}] {message}")
+
+    def _log_error(self, event_type: str, message: str, error_obj: Optional[Exception] = None, **kwargs):
+        if self.logger:
+            self.logger.error(event_type, message, error_obj=error_obj, **kwargs)
+        else:
+            err = f" | {error_obj}" if error_obj else ""
+            print(f"[ERROR] [{event_type}] {message}{err}")
+
+    async def get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=60)
+            )
+        return self._session
+
+    async def close(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    # --- PROVIDER 1: GROQ ---
+    async def call_groq(
+        self,
+        messages: List[Dict[str, str]],
+        model: Optional[str] = None,
+        max_tokens: int = 400,
+        use_reasoning: bool = False,
+        timeout: int = 8,
+    ) -> Tuple[str, str]:
+        if not self.groq_key:
+            raise ValueError("GROQ_API_KEY tidak dikonfigurasi.")
+
+        target_model = model or self.groq_model
+        session = await self.get_session()
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.groq_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot/1.0"
+        }
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": self.temperature,
+        }
+
+        # Model reasoning butuh token floor dan reasoning_effort spesifik
+        if "gpt-oss" in target_model.lower():
+            payload["max_completion_tokens"] = max(max_tokens, 2048 if use_reasoning else 400)
+            payload["reasoning_effort"] = "medium" if use_reasoning else "low"
+        elif "qwen" in target_model.lower():
+            payload["reasoning_effort"] = "medium" if use_reasoning else "low"
+            if use_reasoning:
+                payload["max_completion_tokens"] = max(max_tokens, 2048)
+            else:
+                payload["max_tokens"] = max_tokens
+        else:
+            payload["max_tokens"] = max_tokens
+
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Groq ({target_model}) HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+            msg = data["choices"][0].get("message", {})
+            content = strip_thinking_tags(msg.get("content") or "")
+            if not content:
+                raise RuntimeError(f"Groq ({target_model}) mengembalikan konten kosong.")
+            finish_reason = data["choices"][0].get("finish_reason", "stop")
+            return content, finish_reason
+
+    # --- PROVIDER 2: GOOGLE (GEMMA & GEMINI REST v1beta) ---
+    async def call_gemini(
+        self,
+        contents: List[Dict[str, Any]],
+        system_instruction: str,
+        model: Optional[str] = None,
+        max_tokens: int = 400,
+        use_reasoning: bool = False,
+        timeout: int = 8,
+    ) -> Tuple[str, str]:
+        if not self.gemini_key:
+            raise ValueError("GEMINI_API_KEY tidak dikonfigurasi.")
+
+        model_name = model or self.gemini_main
+        session = await self.get_session()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.gemini_key}"
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot/1.0"
+        }
+
+        effective_max_tokens = max(max_tokens, 2048) if (use_reasoning and model_name.startswith("gemini-3")) else max_tokens
+        gen_config: Dict[str, Any] = {
+            "maxOutputTokens": effective_max_tokens,
+            "temperature": self.temperature,
+        }
+        # Hanya kirim thinkingConfig untuk seri Gemini 3.x; Gemma tidak boleh menerima thinkingConfig
+        if model_name.startswith("gemini-3"):
+            gen_config["thinkingConfig"] = {"thinkingLevel": "medium" if use_reasoning else "low"}
+
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_config
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {
+                "parts": [{"text": system_instruction}]
+            }
+
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Google ({model_name}) HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+            candidates = data.get("candidates", [])
+            if not candidates:
+                raise RuntimeError("Google AI mengembalikan kandidat jawaban kosong.")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            if not parts:
+                raise RuntimeError("Google AI mengembalikan konten kosong.")
+            # Gabungkan hanya part non-thought agar internal reasoning tidak bocor
+            text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+            content = strip_thinking_tags("\n".join(text_parts))
+            if not content:
+                raise RuntimeError("Google AI mengembalikan konten teks kosong.")
+            finish_reason = candidates[0].get("finishReason", "STOP")
+            return content, finish_reason
+
+    async def call_gemini_with_fallback(
+        self,
+        contents: List[Dict[str, Any]],
+        system_instruction: str,
+        max_tokens: int = 400,
+        use_reasoning: bool = False,
+        timeout: int = 8,
+    ) -> Tuple[str, str]:
+        try:
+            return await self.call_gemini(
+                contents,
+                system_instruction,
+                model=self.gemini_main,
+                max_tokens=max_tokens,
+                use_reasoning=use_reasoning,
+                timeout=timeout,
+            )
+        except Exception as e:
+            self._log_error("AI_GEMINI_FAIL", f"Gemini utama ({self.gemini_main}) gagal, beralih ke sub-model ({self.gemini_sub})", error_obj=e)
+            return await self.call_gemini(
+                contents,
+                system_instruction,
+                model=self.gemini_sub,
+                max_tokens=max_tokens,
+                use_reasoning=use_reasoning,
+                timeout=timeout,
+            )
+
+    # --- PROVIDER 3: CEREBRAS ---
+    async def call_cerebras(self, messages: List[Dict[str, str]], max_tokens: int = 400) -> Tuple[str, str]:
+        if not self.cerebras_key:
+            raise ValueError("CEREBRAS_API_KEY tidak dikonfigurasi.")
+
+        session = await self.get_session()
+        url = "https://api.cerebras.ai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.cerebras_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot/1.0"
+        }
+        payload = {
+            "model": self.cerebras_model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": self.temperature,
+        }
+
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Cerebras HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+            content = data["choices"][0]["message"]["content"].strip()
+            finish_reason = data["choices"][0].get("finish_reason", "stop")
+            return content, finish_reason
+
+    # --- PROVIDER 4: OPENROUTER ---
+    async def call_openrouter(
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: int = 400,
+        timeout: int = 8,
+    ) -> Tuple[str, str]:
+        if not self.openrouter_key:
+            raise ValueError("OPENROUTER_API_KEY tidak dikonfigurasi.")
+
+        session = await self.get_session()
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://discord.com",
+            "X-Title": "Jiromi",
+            "User-Agent": "DiscordBot/1.0"
+        }
+        payload = {
+            "model": self.openrouter_model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": self.temperature,
+            "provider": {
+                "data_collection": "deny"  # Proteksi Privasi
+            }
+        }
+
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"OpenRouter HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+            choices = data.get("choices", [])
+            if not choices:
+                raise RuntimeError("OpenRouter mengembalikan choices kosong.")
+            msg = choices[0].get("message", {})
+            content = strip_thinking_tags(msg.get("content") or "")
+            if not content:
+                raise RuntimeError("OpenRouter mengembalikan konten kosong.")
+            finish_reason = choices[0].get("finish_reason", "stop")
+            return content, finish_reason
+
+    # --- ORKESTRATOR FALLBACK 3-TIER DINAMIS DENGAN CIRCUIT BREAKER ---
+    async def ask_with_fallback(
+        self,
+        openai_messages: List[Dict[str, str]],
+        gemini_contents: List[Dict[str, Any]],
+        system_instruction: str,
+        max_tokens: int = 400,
+        use_reasoning: bool = False,
+    ) -> Tuple[str, str, str]:
+        """
+        Mengeksekusi pipeline 3-tier dinamis berdasarkan kebutuhan reasoning:
+        - use_reasoning=False (Mode Ringan, timeout 8s):
+          1. Google-Gemma   (gemma-4-31b-it)
+          2. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low)
+          3. OpenRouter     (google/gemma-4-31b-it:free)
+        - use_reasoning=True (Mode Mendalam, timeout 18s):
+          1. Google-Gemini  (gemini-3.5-flash-lite, thinkingLevel: medium, floor 2048)
+          2. Groq-Secondary (openai/gpt-oss-120b, reasoning_effort: medium, floor 2048)
+          3. OpenRouter     (google/gemma-4-31b-it:free)
+        """
+        req_timeout = 18 if use_reasoning else 8
+
+        if use_reasoning:
+            pipeline = [
+                (
+                    "Google-Gemini",
+                    lambda: self.call_gemini_with_fallback(
+                        gemini_contents,
+                        system_instruction,
+                        max_tokens=max_tokens,
+                        use_reasoning=True,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    "Groq-Secondary",
+                    lambda: self.call_groq(
+                        openai_messages,
+                        model=self.groq_fallback_model,
+                        max_tokens=max_tokens,
+                        use_reasoning=True,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    "OpenRouter",
+                    lambda: self.call_openrouter(
+                        openai_messages,
+                        max_tokens=max(max_tokens, 2048),
+                        timeout=req_timeout,
+                    ),
+                ),
+            ]
+        else:
+            pipeline = [
+                (
+                    "Google-Gemma",
+                    lambda: self.call_gemini(
+                        gemini_contents,
+                        system_instruction,
+                        model=self.gemma_model,
+                        max_tokens=max_tokens,
+                        use_reasoning=False,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    "Groq-Primary",
+                    lambda: self.call_groq(
+                        openai_messages,
+                        model=self.groq_model,
+                        max_tokens=max_tokens,
+                        use_reasoning=False,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    "OpenRouter",
+                    lambda: self.call_openrouter(
+                        openai_messages,
+                        max_tokens=max_tokens,
+                        timeout=req_timeout,
+                    ),
+                ),
+            ]
+
+        last_error = None
+        now = time.time()
+
+        for name, caller in pipeline:
+            # 1. Cek apakah tier dinonaktifkan secara manual lewat DISABLED_TIERS
+            if name.lower() in self.disabled_tiers:
+                self._log_info("AI_SKIP", f"Tier {name} dinonaktifkan via DISABLED_TIERS, melompati...")
+                continue
+
+            # 2. Cek apakah tier sedang terkena Circuit Breaker (cooldown setelah 429)
+            cooldown_until = self._circuit_breakers.get(name, 0)
+            if cooldown_until > now:
+                rem = int(cooldown_until - now)
+                self._log_info("AI_SKIP", f"Tier {name} sedang cooldown limit 429 ({rem} detik tersisa), melompati...")
+                continue
+
+            # 3. Jalankan pemanggilan tier
+            try:
+                self._log_info("AI_DISPATCH", f"Menghubungi penyedia AI: {name}...")
+                content, finish_reason = await caller()
+                if not content or not content.strip():
+                    raise RuntimeError("Penyedia mengembalikan teks kosong.")
+
+                self._log_info("AI_SUCCESS", f"Berhasil dijawab oleh penyedia: {name} (finish: {finish_reason})")
+                return content.strip(), finish_reason, name
+
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                # Jika terkena 429 Rate Limit, aktifkan Circuit Breaker 60 detik
+                if "429" in err_str:
+                    self._circuit_breakers[name] = time.time() + 60.0
+                    self._log_error("AI_CIRCUIT_BREAKER", f"Tier {name} terkena 429 Rate Limit! Cooldown 60 detik diaktifkan.", error_obj=e)
+                else:
+                    self._log_error("AI_FALLBACK", f"Penyedia {name} gagal merespons, mencoba cadangan berikutnya...", error_obj=e)
+
+        raise RuntimeError(f"Semua penyedia AI cadangan gagal merespons. Terakhir: {last_error}")
