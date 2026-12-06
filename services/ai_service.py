@@ -10,15 +10,15 @@ from utils.dynamic_reply import strip_thinking_tags
 class AIService:
     """
     Multi-Provider AI Service dengan Pipeline 3-Tier Dinamis (Selective Reasoning)
-    dan Circuit Breaker anti-lag untuk limit 429:
+    dan Circuit Breaker per-model untuk 429/503/UNAVAILABLE:
 
-    Mode Ringan (use_reasoning=False, timeout 8s):
-    1. Google-Gemma   (gemma-4-31b-it | tanpa thinkingConfig)
-    2. Groq-Primary   (qwen/qwen3.8-27b | reasoning_effort: low)
-    3. OpenRouter     (google/gemma-4-31b-it:free | data_collection: deny)
+    Mode Ringan (use_reasoning=False):
+    1. Groq-Primary   (qwen/qwen3.8-27b | reasoning_effort: low, timeout 8s)
+    2. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite | thinkingLevel: low, timeout 8s)
+    3. OpenRouter     (google/gemma-4-31b-it:free | data_collection: deny, timeout 10s)
 
     Mode Mendalam (use_reasoning=True, timeout 18s):
-    1. Google-Gemini  (gemini-3.5-flash-lite | thinkingLevel: medium, floor 2048)
+    1. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite | thinkingLevel: medium, floor 2048)
     2. Groq-Secondary (openai/gpt-oss-120b | reasoning_effort: medium, floor 2048)
     3. OpenRouter     (google/gemma-4-31b-it:free | data_collection: deny)
     """
@@ -69,8 +69,31 @@ class AIService:
         if self.logger:
             self.logger.error(event_type, message, error_obj=error_obj, **kwargs)
         else:
-            err = f" | {error_obj}" if error_obj else ""
+            err = f" | {type(error_obj).__name__}: {error_obj}" if error_obj is not None else ""
             print(f"[ERROR] [{event_type}] {message}{err}")
+
+    def _is_circuit_open(self, model_key: str) -> Optional[int]:
+        """Mengembalikan sisa detik cooldown jika model sedang terkena Circuit Breaker."""
+        cooldown_until = self._circuit_breakers.get(model_key, 0.0)
+        rem = cooldown_until - time.time()
+        if rem > 0:
+            return max(1, int(rem))
+        return None
+
+    def _is_rate_or_unavailable(self, err: Exception) -> bool:
+        err_upper = str(err).upper()
+        return "429" in err_upper or "503" in err_upper or "UNAVAILABLE" in err_upper
+
+    def _record_circuit_failure(self, label: str, model_key: str, err: Exception, fallback_event: str) -> None:
+        if self._is_rate_or_unavailable(err):
+            self._circuit_breakers[model_key] = time.time() + 60.0
+            self._log_error(
+                "AI_CIRCUIT_BREAKER",
+                f"Model {model_key} ({label}) terkena 429/503! Cooldown 60 detik diaktifkan.",
+                error_obj=err,
+            )
+        else:
+            self._log_error(fallback_event, f"Model {model_key} ({label}) gagal merespons, mencoba cadangan berikutnya...", error_obj=err)
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -201,25 +224,31 @@ class AIService:
         use_reasoning: bool = False,
         timeout: int = 8,
     ) -> Tuple[str, str]:
-        try:
-            return await self.call_gemini(
-                contents,
-                system_instruction,
-                model=self.gemini_main,
-                max_tokens=max_tokens,
-                use_reasoning=use_reasoning,
-                timeout=timeout,
-            )
-        except Exception as e:
-            self._log_error("AI_GEMINI_FAIL", f"Gemini utama ({self.gemini_main}) gagal, beralih ke sub-model ({self.gemini_sub})", error_obj=e)
-            return await self.call_gemini(
-                contents,
-                system_instruction,
-                model=self.gemini_sub,
-                max_tokens=max_tokens,
-                use_reasoning=use_reasoning,
-                timeout=timeout,
-            )
+        models = [self.gemini_main]
+        if self.gemini_sub and self.gemini_sub != self.gemini_main:
+            models.append(self.gemini_sub)
+
+        last_error: Optional[Exception] = None
+        for model_name in models:
+            rem = self._is_circuit_open(model_name)
+            if rem is not None:
+                self._log_info("AI_SKIP", f"Model {model_name} sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
+                continue
+
+            try:
+                return await self.call_gemini(
+                    contents,
+                    system_instruction,
+                    model=model_name,
+                    max_tokens=max_tokens,
+                    use_reasoning=use_reasoning,
+                    timeout=timeout,
+                )
+            except Exception as e:
+                last_error = e
+                self._record_circuit_failure("Google-Gemini", model_name, e, "AI_GEMINI_FAIL")
+
+        raise last_error or RuntimeError("Semua model Google-Gemini sedang cooldown 429/503.")
 
     # --- PROVIDER 3: CEREBRAS ---
     async def call_cerebras(self, messages: List[Dict[str, str]], max_tokens: int = 400) -> Tuple[str, str]:
@@ -304,21 +333,21 @@ class AIService:
     ) -> Tuple[str, str, str]:
         """
         Mengeksekusi pipeline 3-tier dinamis berdasarkan kebutuhan reasoning:
-        - use_reasoning=False (Mode Ringan, timeout 8s):
-          1. Google-Gemma   (gemma-4-31b-it)
-          2. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low)
-          3. OpenRouter     (google/gemma-4-31b-it:free)
+        - use_reasoning=False (Mode Ringan):
+          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low, timeout 8s)
+          2. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite, thinkingLevel: low, timeout 8s)
+          3. OpenRouter     (google/gemma-4-31b-it:free, timeout 10s)
         - use_reasoning=True (Mode Mendalam, timeout 18s):
-          1. Google-Gemini  (gemini-3.5-flash-lite, thinkingLevel: medium, floor 2048)
+          1. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite, thinkingLevel: medium, floor 2048)
           2. Groq-Secondary (openai/gpt-oss-120b, reasoning_effort: medium, floor 2048)
           3. OpenRouter     (google/gemma-4-31b-it:free)
         """
-        req_timeout = 18 if use_reasoning else 8
-
         if use_reasoning:
+            req_timeout = 18
             pipeline = [
                 (
                     "Google-Gemini",
+                    None,
                     lambda: self.call_gemini_with_fallback(
                         gemini_contents,
                         system_instruction,
@@ -329,6 +358,7 @@ class AIService:
                 ),
                 (
                     "Groq-Secondary",
+                    self.groq_fallback_model,
                     lambda: self.call_groq(
                         openai_messages,
                         model=self.groq_fallback_model,
@@ -339,6 +369,7 @@ class AIService:
                 ),
                 (
                     "OpenRouter",
+                    self.openrouter_model,
                     lambda: self.call_openrouter(
                         openai_messages,
                         max_tokens=max(max_tokens, 2048),
@@ -349,51 +380,52 @@ class AIService:
         else:
             pipeline = [
                 (
-                    "Google-Gemma",
-                    lambda: self.call_gemini(
-                        gemini_contents,
-                        system_instruction,
-                        model=self.gemma_model,
-                        max_tokens=max_tokens,
-                        use_reasoning=False,
-                        timeout=req_timeout,
-                    ),
-                ),
-                (
                     "Groq-Primary",
+                    self.groq_model,
                     lambda: self.call_groq(
                         openai_messages,
                         model=self.groq_model,
                         max_tokens=max_tokens,
                         use_reasoning=False,
-                        timeout=req_timeout,
+                        timeout=8,
+                    ),
+                ),
+                (
+                    "Google-Gemini",
+                    None,
+                    lambda: self.call_gemini_with_fallback(
+                        gemini_contents,
+                        system_instruction,
+                        max_tokens=max_tokens,
+                        use_reasoning=False,
+                        timeout=8,
                     ),
                 ),
                 (
                     "OpenRouter",
+                    self.openrouter_model,
                     lambda: self.call_openrouter(
                         openai_messages,
                         max_tokens=max_tokens,
-                        timeout=req_timeout,
+                        timeout=10,
                     ),
                 ),
             ]
 
         last_error = None
-        now = time.time()
 
-        for name, caller in pipeline:
+        for name, model_key, caller in pipeline:
             # 1. Cek apakah tier dinonaktifkan secara manual lewat DISABLED_TIERS
             if name.lower() in self.disabled_tiers:
                 self._log_info("AI_SKIP", f"Tier {name} dinonaktifkan via DISABLED_TIERS, melompati...")
                 continue
 
-            # 2. Cek apakah tier sedang terkena Circuit Breaker (cooldown setelah 429)
-            cooldown_until = self._circuit_breakers.get(name, 0)
-            if cooldown_until > now:
-                rem = int(cooldown_until - now)
-                self._log_info("AI_SKIP", f"Tier {name} sedang cooldown limit 429 ({rem} detik tersisa), melompati...")
-                continue
+            # 2. Cek apakah model sedang terkena Circuit Breaker (429/503/UNAVAILABLE)
+            if model_key is not None:
+                rem = self._is_circuit_open(model_key)
+                if rem is not None:
+                    self._log_info("AI_SKIP", f"Model {model_key} ({name}) sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
+                    continue
 
             # 3. Jalankan pemanggilan tier
             try:
@@ -407,11 +439,8 @@ class AIService:
 
             except Exception as e:
                 last_error = e
-                err_str = str(e)
-                # Jika terkena 429 Rate Limit, aktifkan Circuit Breaker 60 detik
-                if "429" in err_str:
-                    self._circuit_breakers[name] = time.time() + 60.0
-                    self._log_error("AI_CIRCUIT_BREAKER", f"Tier {name} terkena 429 Rate Limit! Cooldown 60 detik diaktifkan.", error_obj=e)
+                if model_key is not None:
+                    self._record_circuit_failure(name, model_key, e, "AI_FALLBACK")
                 else:
                     self._log_error("AI_FALLBACK", f"Penyedia {name} gagal merespons, mencoba cadangan berikutnya...", error_obj=e)
 

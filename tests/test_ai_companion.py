@@ -77,17 +77,17 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_chain_simulation(self):
         ai = AIService()
 
-        # Mode ringan (use_reasoning=False): Tier 1 Google-Gemma gagal -> Tier 2 Groq-Primary berhasil
-        ai.call_gemini = AsyncMock(side_effect=RuntimeError("Gemini 503 Service Unavailable"))
-        ai.call_groq = AsyncMock(return_value=("Balasan dari Groq!", "stop"))
+        # Mode ringan (use_reasoning=False): Tier 1 Groq-Primary gagal -> Tier 2 Google-Gemini berhasil
+        ai.call_groq = AsyncMock(side_effect=RuntimeError("Groq 503 Service Unavailable"))
+        ai.call_gemini_with_fallback = AsyncMock(return_value=("Balasan dari Gemini!", "STOP"))
         ai.call_openrouter = AsyncMock()
 
         result, finish_reason, provider = await ai.ask_with_fallback([], [], "system prompt", use_reasoning=False)
-        self.assertEqual(result, "Balasan dari Groq!")
-        self.assertEqual(finish_reason, "stop")
-        self.assertEqual(provider, "Groq-Primary")
-        ai.call_gemini.assert_called_once()
+        self.assertEqual(result, "Balasan dari Gemini!")
+        self.assertEqual(finish_reason, "STOP")
+        self.assertEqual(provider, "Google-Gemini")
         ai.call_groq.assert_called_once()
+        ai.call_gemini_with_fallback.assert_called_once()
         ai.call_openrouter.assert_not_called()
 
         await ai.close()
@@ -95,20 +95,41 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
     async def test_circuit_breaker_on_429(self):
         ai = AIService()
 
-        # Tier 1 (Google-Gemma) returns 429, fallback to Tier 2 (Groq-Primary)
-        ai.call_gemini = AsyncMock(side_effect=RuntimeError("Google 429 Rate limit reached"))
-        ai.call_groq = AsyncMock(return_value=("Balasan dari Groq!", "stop"))
+        # Tier 1 (Groq-Primary) returns 429, fallback to Tier 2 (Google-Gemini)
+        ai.call_groq = AsyncMock(side_effect=RuntimeError("Groq 429 Rate limit reached"))
+        ai.call_gemini_with_fallback = AsyncMock(return_value=("Balasan dari Gemini!", "STOP"))
 
-        # Panggilan pertama: Gemma dipanggil lalu kena 429, lanjut ke Groq
+        # Panggilan pertama: Groq dipanggil lalu kena 429, lanjut ke Google-Gemini
         result, _, provider = await ai.ask_with_fallback([], [], "system prompt", use_reasoning=False)
-        self.assertEqual(provider, "Groq-Primary")
-        self.assertEqual(ai.call_gemini.call_count, 1)
+        self.assertEqual(provider, "Google-Gemini")
+        self.assertEqual(ai.call_groq.call_count, 1)
 
-        # Panggilan kedua: Google-Gemma harus langsung di-skip oleh Circuit Breaker
+        # Panggilan kedua: Groq-Primary (model qwen) harus langsung di-skip oleh Circuit Breaker
         result2, _, provider2 = await ai.ask_with_fallback([], [], "system prompt", use_reasoning=False)
-        self.assertEqual(provider2, "Groq-Primary")
-        # call_gemini tidak boleh dipanggil lagi (tetap 1)
-        self.assertEqual(ai.call_gemini.call_count, 1)
+        self.assertEqual(provider2, "Google-Gemini")
+        self.assertEqual(ai.call_groq.call_count, 1)
+
+        await ai.close()
+
+    async def test_circuit_breaker_per_model_gemini_503(self):
+        ai = AIService()
+
+        async def mock_call_gemini(contents, sys_inst, model=None, **kwargs):
+            if model == ai.gemini_main:
+                raise RuntimeError("Google (gemini-3.5-flash-lite) HTTP 503: UNAVAILABLE")
+            return ("Balasan dari 3.1!", "STOP")
+
+        ai.call_gemini = AsyncMock(side_effect=mock_call_gemini)
+
+        # Panggilan 1: 3.5 kena 503 -> langsung fallback ke 3.1
+        res1, _ = await ai.call_gemini_with_fallback([], "sys")
+        self.assertEqual(res1, "Balasan dari 3.1!")
+        self.assertEqual(ai.call_gemini.call_count, 2)
+
+        # Panggilan 2: 3.5 di-skip circuit breaker, langsung tembak 3.1 tanpa membuang request ke 3.5
+        res2, _ = await ai.call_gemini_with_fallback([], "sys")
+        self.assertEqual(res2, "Balasan dari 3.1!")
+        self.assertEqual(ai.call_gemini.call_count, 3)
 
         await ai.close()
 
