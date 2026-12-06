@@ -73,6 +73,18 @@ class TestDynamicReply(unittest.TestCase):
         self.assertEqual(finalize_reply("<think>cek</think>Halo bro", "stop"), "Halo bro")
         self.assertEqual(finalize_reply("Info terbaru sudah rilis kemarin [1] [2, 3].", "stop"), "Info terbaru sudah rilis kemarin.")
 
+    def test_finalize_converts_html_outside_code_blocks(self):
+        raw = (
+            "Ini cuma <i>gimmick</i> dan <b>penting</b> serta <u>garis</u>, <s>coret</s>!<br/>"
+            "Baris baru: <em>miring</em>, <strong>tebal</strong>, <del>hapus</del>.<br >"
+            "Inline `<i>tetap</i>` dan blok:\n```html\n<b>jangan diubah</b>\n<i>utuh</i>\n```"
+        )
+        out = finalize_reply(raw, "stop")
+        self.assertIn("Ini cuma *gimmick* dan **penting** serta __garis__, ~~coret~~!\n", out)
+        self.assertIn("Baris baru: *miring*, **tebal**, ~~hapus~~.\n", out)
+        self.assertIn("`<i>tetap</i>`", out)
+        self.assertIn("```html\n<b>jangan diubah</b>\n<i>utuh</i>\n```", out)
+
     def test_finalize_trims_to_last_sentence(self):
         text = "Kalimat pertama lengkap. Kalimat kedua juga lengkap. Kalimat ketiga yang terpot"
         out = finalize_reply(text, "length")

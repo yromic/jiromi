@@ -166,6 +166,27 @@ TRUNCATED_REASONS = {"length", "max_tokens", "MAX_TOKENS"}
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _THINK_OPEN_RE = re.compile(r"<(?:think|thought)>.*$", re.DOTALL | re.IGNORECASE)
 _CITATION_RE = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\](?!\()")
+_CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+_HTML_TAG_RULES = (
+    (re.compile(r"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>", re.DOTALL | re.IGNORECASE), r"*\1*"),
+    (re.compile(r"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>", re.DOTALL | re.IGNORECASE), r"**\1**"),
+    (re.compile(r"<u\b[^>]*>(.*?)</u>", re.DOTALL | re.IGNORECASE), r"__\1__"),
+    (re.compile(r"<(?:s|del)\b[^>]*>(.*?)</(?:s|del)>", re.DOTALL | re.IGNORECASE), r"~~\1~~"),
+    (re.compile(r"<br\s*/?>", re.IGNORECASE), "\n"),
+)
+
+
+def html_to_discord_markdown(text: str) -> str:
+    """Konversi tag HTML inline umum ke Markdown Discord tanpa merusak isi blok/inline code."""
+    if not text or "<" not in text:
+        return text
+    segments = _CODE_SEGMENT_RE.split(text)
+    for i in range(0, len(segments), 2):
+        seg = segments[i]
+        for pattern, repl in _HTML_TAG_RULES:
+            seg = pattern.sub(repl, seg)
+        segments[i] = seg
+    return "".join(segments)
 
 
 def strip_thinking_tags(text: str) -> str:
@@ -178,9 +199,10 @@ def strip_thinking_tags(text: str) -> str:
 
 
 def finalize_reply(text: str, finish_reason: str | None = None) -> str:
-    """Bersihkan tag thinking, sitasi grounding [1], dan rapikan jawaban yang kena limit token."""
+    """Bersihkan tag thinking, sitasi grounding [1], tag HTML inline, dan rapikan jawaban terpotong."""
     text = strip_thinking_tags(text or "")
     text = _CITATION_RE.sub("", text).strip()
+    text = html_to_discord_markdown(text)
     if finish_reason not in TRUNCATED_REASONS:
         return text
 
