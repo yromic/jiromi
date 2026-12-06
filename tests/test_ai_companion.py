@@ -133,7 +133,7 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
 
         await ai.close()
 
-    async def test_call_gemini_payload_includes_google_search_tool(self):
+    async def test_call_gemini_payload_excludes_google_search_tool(self):
         ai = AIService()
         ai.gemini_key = "dummy-key"
 
@@ -143,7 +143,7 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
             status = 200
 
             async def json(self):
-                return {"candidates": [{"content": {"parts": [{"text": "Hasil search"}]}, "finishReason": "STOP"}]}
+                return {"candidates": [{"content": {"parts": [{"text": "Hasil reguler"}]}, "finishReason": "STOP"}]}
 
             async def __aenter__(self):
                 return self
@@ -159,45 +159,80 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
         ai.get_session = AsyncMock(return_value=DummySession())
 
         res, finish = await ai.call_gemini(
-            [{"role": "user", "parts": [{"text": "berita terbaru hari ini"}]}],
+            [{"role": "user", "parts": [{"text": "halo bro"}]}],
             "sys",
             model="gemini-3.5-flash-lite",
             use_reasoning=False,
-            use_search=True,
         )
-        self.assertEqual(res, "Hasil search")
+        self.assertEqual(res, "Hasil reguler")
         self.assertEqual(finish, "STOP")
-        self.assertEqual(captured_payload.get("tools"), [{"google_search": {}}])
+        self.assertNotIn("tools", captured_payload)
         self.assertEqual(captured_payload["generationConfig"]["thinkingConfig"], {"thinkingLevel": "low"})
 
         await ai.close()
 
-    async def test_circuit_breaker_search_isolated_from_regular_gemini(self):
+    async def test_search_tavily_payload_and_prompt_injection(self):
         ai = AIService()
+        captured_req = {}
 
-        async def mock_call_gemini(contents, sys_inst, model=None, use_search=False, **kwargs):
-            if use_search:
-                raise RuntimeError(f"Google ({model}) HTTP 429: quota search habis")
-            return (f"Reguler {model}", "STOP")
+        class DummyTavilyResp:
+            status = 200
 
-        ai.call_gemini = AsyncMock(side_effect=mock_call_gemini)
+            async def json(self):
+                return {
+                    "answer": "Patch Valorant terbaru sudah rilis.",
+                    "results": [
+                        {"title": "Riot Patch", "content": "Detail perubahan agent dan map."},
+                    ],
+                }
 
-        # Mode Search gagal 429 untuk 3.5:search dan 3.1:search
-        with self.assertRaises(RuntimeError):
-            await ai.call_gemini_with_fallback([], "sys", use_search=True)
+            async def __aenter__(self):
+                return self
 
-        self.assertIn(f"{ai.gemini_main}:search", ai._circuit_breakers)
-        self.assertNotIn(ai.gemini_main, ai._circuit_breakers)
+            async def __aexit__(self, *args):
+                return False
 
-        # Mode Reguler (use_search=False) harus tetap bisa memanggil 3.5 tanpa ter-skip
-        res, _ = await ai.call_gemini_with_fallback([], "sys", use_search=False)
-        self.assertEqual(res, f"Reguler {ai.gemini_main}")
+        class DummySession:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_req["url"] = url
+                captured_req["headers"] = headers
+                captured_req["json"] = json
+                return DummyTavilyResp()
+
+        ai.get_session = AsyncMock(return_value=DummySession())
+
+        captured_llm_msgs = []
+
+        async def mock_groq(messages, **kwargs):
+            captured_llm_msgs.extend(messages)
+            return ("Ini info patch barunya bro!", "stop")
+
+        ai.call_groq = AsyncMock(side_effect=mock_groq)
+
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test-key"}):
+            orig_msgs = [{"role": "user", "content": "<@12345> update patch valorant terbaru hari ini?"}]
+            res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
+
+        self.assertEqual(provider, "Groq-Primary")
+        self.assertIn("Ini info patch barunya bro!", res)
+        self.assertEqual(captured_req["url"], "https://api.tavily.com/search")
+        self.assertEqual(captured_req["headers"]["Authorization"], "Bearer tvly-test-key")
+        self.assertEqual(captured_req["json"]["search_depth"], "basic")
+        self.assertEqual(captured_req["json"]["max_results"], 3)
+        self.assertTrue(captured_req["json"]["include_answer"])
+        self.assertNotIn("<@12345>", captured_req["json"]["query"])
+
+        injected_text = captured_llm_msgs[-1]["content"]
+        self.assertIn("[Hasil pencarian web terbaru:", injected_text)
+        self.assertIn("Patch Valorant terbaru sudah rilis.", injected_text)
+        self.assertIn("Riot Patch: Detail perubahan agent dan map.", injected_text)
+        # Pastikan list asli tidak ikut termutasi
+        self.assertNotIn("[Hasil pencarian web terbaru:", orig_msgs[0]["content"])
 
         await ai.close()
 
-    async def test_search_graceful_fallback_adds_system_note_to_groq(self):
+    async def test_search_tavily_missing_key_or_error_triggers_fallback_note(self):
         ai = AIService()
-        ai.call_gemini_with_fallback = AsyncMock(side_effect=RuntimeError("Search timeout"))
         captured_msgs = []
 
         async def mock_groq(messages, **kwargs):
@@ -206,14 +241,21 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
 
         ai.call_groq = AsyncMock(side_effect=mock_groq)
 
-        orig_msgs = [{"role": "user", "content": "berita terbaru hari ini?"}]
-        res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
+        # 1. TAVILY_API_KEY kosong
+        with patch.dict(os.environ, {"TAVILY_API_KEY": ""}):
+            orig_msgs = [{"role": "user", "content": "berita terbaru hari ini?"}]
+            res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
 
         self.assertEqual(provider, "Groq-Primary")
         self.assertIn("Maaf bro", res)
         self.assertIn("Pencarian internet sedang gagal", captured_msgs[-1]["content"])
-        # Pastikan list asli tidak ikut termutasi
         self.assertNotIn("Pencarian internet sedang gagal", orig_msgs[0]["content"])
+
+        # 2. Tavily mengembalikan HTTP 429 -> masuk circuit breaker "tavily" dan tetap fallback note
+        captured_msgs.clear()
+        ai.search_tavily = AsyncMock(return_value=None)
+        await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
+        self.assertIn("Pencarian internet sedang gagal", captured_msgs[-1]["content"])
 
         await ai.close()
 

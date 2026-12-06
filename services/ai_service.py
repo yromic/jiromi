@@ -1,5 +1,6 @@
 # services/ai_service.py
 import os
+import re
 import time
 import aiohttp
 from typing import Any, Dict, List, Optional, Tuple
@@ -166,7 +167,6 @@ class AIService:
         model: Optional[str] = None,
         max_tokens: int = 400,
         use_reasoning: bool = False,
-        use_search: bool = False,
         timeout: int = 8,
     ) -> Tuple[str, str]:
         if not self.gemini_key:
@@ -193,8 +193,6 @@ class AIService:
             "contents": contents,
             "generationConfig": gen_config
         }
-        if use_search:
-            payload["tools"] = [{"google_search": {}}]
         if system_instruction:
             payload["systemInstruction"] = {
                 "parts": [{"text": system_instruction}]
@@ -225,7 +223,6 @@ class AIService:
         system_instruction: str,
         max_tokens: int = 400,
         use_reasoning: bool = False,
-        use_search: bool = False,
         timeout: int = 8,
     ) -> Tuple[str, str]:
         models = [self.gemini_main]
@@ -234,10 +231,9 @@ class AIService:
 
         last_error: Optional[Exception] = None
         for model_name in models:
-            cb_key = f"{model_name}:search" if use_search else model_name
-            rem = self._is_circuit_open(cb_key)
+            rem = self._is_circuit_open(model_name)
             if rem is not None:
-                self._log_info("AI_SKIP", f"Model {cb_key} sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
+                self._log_info("AI_SKIP", f"Model {model_name} sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
                 continue
 
             try:
@@ -247,12 +243,11 @@ class AIService:
                     model=model_name,
                     max_tokens=max_tokens,
                     use_reasoning=use_reasoning,
-                    use_search=use_search,
                     timeout=timeout,
                 )
             except Exception as e:
                 last_error = e
-                self._record_circuit_failure("Google-Gemini", cb_key, e, "AI_GEMINI_FAIL")
+                self._record_circuit_failure("Google-Gemini", model_name, e, "AI_GEMINI_FAIL")
 
         raise last_error or RuntimeError("Semua model Google-Gemini sedang cooldown 429/503.")
 
@@ -328,17 +323,109 @@ class AIService:
             finish_reason = choices[0].get("finish_reason", "stop")
             return content, finish_reason
 
-    # --- ORKESTRATOR FALLBACK 3-MODE DINAMIS DENGAN CIRCUIT BREAKER ---
+    # --- SEARCH: TAVILY WEB SEARCH API ---
+    async def search_tavily(self, query: str, max_results: int = 3) -> Optional[str]:
+        api_key = os.getenv("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            return None
+
+        clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
+        if not clean_query:
+            return None
+
+        rem = self._is_circuit_open("tavily")
+        if rem is not None:
+            self._log_info("AI_SKIP", f"Tavily Search sedang cooldown ({rem} detik tersisa), melompati...")
+            return None
+
+        session = await self.get_session()
+        url = "https://api.tavily.com/search"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "query": clean_query[:400],
+            "search_depth": "basic",
+            "max_results": max_results,
+            "include_answer": True,
+        }
+
+        try:
+            async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    raise RuntimeError(f"Tavily HTTP {resp.status}: {body[:200]}")
+                data = await resp.json()
+
+            lines: List[str] = []
+            answer = (data.get("answer") or "").strip()
+            if answer:
+                lines.append(f"Ringkasan: {answer}")
+
+            for item in (data.get("results") or [])[:max_results]:
+                title = (item.get("title") or "Sumber").strip()
+                snippet = (item.get("content") or "").strip().replace("\n", " ")[:250]
+                if snippet:
+                    lines.append(f"- {title}: {snippet}")
+
+            formatted = "\n".join(lines).strip()
+            return formatted[:1200] if formatted else None
+
+        except Exception as e:
+            err_upper = str(e).upper()
+            if "429" in err_upper or "432" in err_upper or "503" in err_upper or "UNAVAILABLE" in err_upper:
+                self._circuit_breakers["tavily"] = time.time() + 60.0
+            self._log_error("AI_SEARCH_ERROR", "Gagal memanggil Tavily Search API", error_obj=e)
+            return None
+
+    # --- ORKESTRATOR FALLBACK 3-TIER DINAMIS DENGAN TAVILY SEARCH ---
     @staticmethod
-    def _with_search_failed_note(openai_messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
-        note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
-        copied = [dict(m) for m in openai_messages]
-        for msg in reversed(copied):
+    def _extract_search_query(openai_messages: List[Dict[str, str]]) -> str:
+        for msg in reversed(openai_messages):
             if msg.get("role") == "user":
-                msg["content"] = f"{msg.get('content', '')}\n\n{note}".strip()
-                return copied
-        copied.append({"role": "user", "content": note})
-        return copied
+                raw = msg.get("content", "")
+                raw = re.sub(r"\[Info waktu saat ini:[^\]]+\]", "", raw)
+                raw = re.sub(r"\[Petunjuk panjang:[^\]]+\]", "", raw)
+                raw = re.sub(r"<@!?\d+>", "", raw)
+                # Ambil baris terakhir yang bermakna agar prefix nama pengirim/reply tidak mengotori query
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                candidate = lines[-1] if lines else raw.strip()
+                if ": " in candidate and len(candidate.split(": ", 1)[0]) <= 32:
+                    candidate = candidate.split(": ", 1)[1]
+                return candidate.strip()
+        return ""
+
+    @staticmethod
+    def _inject_search_context(
+        openai_messages: List[Dict[str, str]],
+        gemini_contents: List[Dict[str, Any]],
+        context_note: str,
+    ) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+        o_msgs = [dict(m) for m in openai_messages]
+        injected = False
+        for msg in reversed(o_msgs):
+            if msg.get("role") == "user":
+                msg["content"] = f"{msg.get('content', '')}\n\n{context_note}".strip()
+                injected = True
+                break
+        if not injected:
+            o_msgs.append({"role": "user", "content": context_note})
+
+        g_contents = [
+            {"role": c.get("role", "user"), "parts": [dict(p) for p in c.get("parts", [])]}
+            for c in gemini_contents
+        ]
+        g_injected = False
+        for item in reversed(g_contents):
+            if item.get("role") == "user" and item.get("parts"):
+                item["parts"][-1]["text"] = f"{item['parts'][-1].get('text', '')}\n\n{context_note}".strip()
+                g_injected = True
+                break
+        if not g_injected:
+            g_contents.append({"role": "user", "parts": [{"text": context_note}]})
+
+        return o_msgs, g_contents
 
     async def ask_with_fallback(
         self,
@@ -350,71 +437,43 @@ class AIService:
         use_search: bool = False,
     ) -> Tuple[str, str, str]:
         """
-        Mengeksekusi pipeline 3-mode dinamis:
-        - Mode 1 Ringan (use_reasoning=False, use_search=False, timeout 8s/10s):
-          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low)
-          2. Google-Gemini  (3.5 -> 3.1, thinkingLevel: low)
-          3. OpenRouter     (gemma-4-31b-it:free)
-        - Mode 2 Mendalam (use_reasoning=True, use_search=False, timeout 18s):
+        Mengeksekusi pipeline 3-tier dinamis dengan opsional Tavily Web Search:
+        - Jika use_search=True: ambil hasil Tavily (atau catatan gagal) lalu sisipkan ke konteks.
+        - Jika use_reasoning=False:
+          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low, timeout 8s)
+          2. Google-Gemini  (3.5 -> 3.1, thinkingLevel: low, timeout 8s)
+          3. OpenRouter     (gemma-4-31b-it:free, timeout 10s)
+        - Jika use_reasoning=True (timeout 18s):
           1. Google-Gemini  (3.5 -> 3.1, thinkingLevel: medium, floor 2048)
           2. Groq-Secondary (gpt-oss-120b, reasoning_effort: medium, floor 2048)
           3. OpenRouter     (gemma-4-31b-it:free)
-        - Mode 3 Live Search (use_search=True, timeout 18s):
-          1. Google-Gemini + Search (3.5 -> 3.1, tools: google_search)
-          2. Groq (tanpa search + catatan gagal search)
-          3. OpenRouter (tanpa search + catatan gagal search)
         """
+        eff_openai = openai_messages
+        eff_gemini = gemini_contents
+
         if use_search:
-            req_timeout = 18
-            fallback_msgs = self._with_search_failed_note(openai_messages)
-            groq_tier_name = "Groq-Secondary" if use_reasoning else "Groq-Primary"
-            groq_target_model = self.groq_fallback_model if use_reasoning else self.groq_model
-            pipeline = [
-                (
-                    "Google-Gemini",
-                    None,
-                    lambda: self.call_gemini_with_fallback(
-                        gemini_contents,
-                        system_instruction,
-                        max_tokens=max_tokens,
-                        use_reasoning=use_reasoning,
-                        use_search=True,
-                        timeout=req_timeout,
-                    ),
-                ),
-                (
-                    groq_tier_name,
-                    groq_target_model,
-                    lambda: self.call_groq(
-                        fallback_msgs,
-                        model=groq_target_model,
-                        max_tokens=max_tokens,
-                        use_reasoning=use_reasoning,
-                        timeout=req_timeout,
-                    ),
-                ),
-                (
-                    "OpenRouter",
-                    self.openrouter_model,
-                    lambda: self.call_openrouter(
-                        fallback_msgs,
-                        max_tokens=max(max_tokens, 2048) if use_reasoning else max_tokens,
-                        timeout=req_timeout,
-                    ),
-                ),
-            ]
-        elif use_reasoning:
+            query = self._extract_search_query(openai_messages)
+            tavily_res = await self.search_tavily(query)
+            if tavily_res:
+                note = (
+                    f"[Hasil pencarian web terbaru:\n{tavily_res}\n"
+                    "Gunakan informasi di atas untuk menjawab dengan gaya santai Jiromi, jangan copy-paste kaku.]"
+                )
+            else:
+                note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
+            eff_openai, eff_gemini = self._inject_search_context(openai_messages, gemini_contents, note)
+
+        if use_reasoning:
             req_timeout = 18
             pipeline = [
                 (
                     "Google-Gemini",
                     None,
                     lambda: self.call_gemini_with_fallback(
-                        gemini_contents,
+                        eff_gemini,
                         system_instruction,
                         max_tokens=max_tokens,
                         use_reasoning=True,
-                        use_search=False,
                         timeout=req_timeout,
                     ),
                 ),
@@ -422,7 +481,7 @@ class AIService:
                     "Groq-Secondary",
                     self.groq_fallback_model,
                     lambda: self.call_groq(
-                        openai_messages,
+                        eff_openai,
                         model=self.groq_fallback_model,
                         max_tokens=max_tokens,
                         use_reasoning=True,
@@ -433,7 +492,7 @@ class AIService:
                     "OpenRouter",
                     self.openrouter_model,
                     lambda: self.call_openrouter(
-                        openai_messages,
+                        eff_openai,
                         max_tokens=max(max_tokens, 2048),
                         timeout=req_timeout,
                     ),
@@ -445,7 +504,7 @@ class AIService:
                     "Groq-Primary",
                     self.groq_model,
                     lambda: self.call_groq(
-                        openai_messages,
+                        eff_openai,
                         model=self.groq_model,
                         max_tokens=max_tokens,
                         use_reasoning=False,
@@ -456,11 +515,10 @@ class AIService:
                     "Google-Gemini",
                     None,
                     lambda: self.call_gemini_with_fallback(
-                        gemini_contents,
+                        eff_gemini,
                         system_instruction,
                         max_tokens=max_tokens,
                         use_reasoning=False,
-                        use_search=False,
                         timeout=8,
                     ),
                 ),
@@ -468,7 +526,7 @@ class AIService:
                     "OpenRouter",
                     self.openrouter_model,
                     lambda: self.call_openrouter(
-                        openai_messages,
+                        eff_openai,
                         max_tokens=max_tokens,
                         timeout=10,
                     ),
