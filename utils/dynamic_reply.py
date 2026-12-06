@@ -165,6 +165,7 @@ TRUNCATED_REASONS = {"length", "max_tokens", "MAX_TOKENS"}
 
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _THINK_OPEN_RE = re.compile(r"<(?:think|thought)>.*$", re.DOTALL | re.IGNORECASE)
+_CITATION_RE = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\](?!\()")
 
 
 def strip_thinking_tags(text: str) -> str:
@@ -177,8 +178,9 @@ def strip_thinking_tags(text: str) -> str:
 
 
 def finalize_reply(text: str, finish_reason: str | None = None) -> str:
-    """Bersihkan tag thinking dan rapikan jawaban yang kena limit token."""
+    """Bersihkan tag thinking, sitasi grounding [1], dan rapikan jawaban yang kena limit token."""
     text = strip_thinking_tags(text or "")
+    text = _CITATION_RE.sub("", text).strip()
     if finish_reason not in TRUNCATED_REASONS:
         return text
 

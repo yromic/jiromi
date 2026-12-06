@@ -133,6 +133,90 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
 
         await ai.close()
 
+    async def test_call_gemini_payload_includes_google_search_tool(self):
+        ai = AIService()
+        ai.gemini_key = "dummy-key"
+
+        captured_payload = {}
+
+        class DummyResp:
+            status = 200
+
+            async def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": "Hasil search"}]}, "finishReason": "STOP"}]}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class DummySession:
+            def post(self, url, headers=None, json=None, timeout=None):
+                captured_payload.update(json or {})
+                return DummyResp()
+
+        ai.get_session = AsyncMock(return_value=DummySession())
+
+        res, finish = await ai.call_gemini(
+            [{"role": "user", "parts": [{"text": "berita terbaru hari ini"}]}],
+            "sys",
+            model="gemini-3.5-flash-lite",
+            use_reasoning=False,
+            use_search=True,
+        )
+        self.assertEqual(res, "Hasil search")
+        self.assertEqual(finish, "STOP")
+        self.assertEqual(captured_payload.get("tools"), [{"google_search": {}}])
+        self.assertEqual(captured_payload["generationConfig"]["thinkingConfig"], {"thinkingLevel": "low"})
+
+        await ai.close()
+
+    async def test_circuit_breaker_search_isolated_from_regular_gemini(self):
+        ai = AIService()
+
+        async def mock_call_gemini(contents, sys_inst, model=None, use_search=False, **kwargs):
+            if use_search:
+                raise RuntimeError(f"Google ({model}) HTTP 429: quota search habis")
+            return (f"Reguler {model}", "STOP")
+
+        ai.call_gemini = AsyncMock(side_effect=mock_call_gemini)
+
+        # Mode Search gagal 429 untuk 3.5:search dan 3.1:search
+        with self.assertRaises(RuntimeError):
+            await ai.call_gemini_with_fallback([], "sys", use_search=True)
+
+        self.assertIn(f"{ai.gemini_main}:search", ai._circuit_breakers)
+        self.assertNotIn(ai.gemini_main, ai._circuit_breakers)
+
+        # Mode Reguler (use_search=False) harus tetap bisa memanggil 3.5 tanpa ter-skip
+        res, _ = await ai.call_gemini_with_fallback([], "sys", use_search=False)
+        self.assertEqual(res, f"Reguler {ai.gemini_main}")
+
+        await ai.close()
+
+    async def test_search_graceful_fallback_adds_system_note_to_groq(self):
+        ai = AIService()
+        ai.call_gemini_with_fallback = AsyncMock(side_effect=RuntimeError("Search timeout"))
+        captured_msgs = []
+
+        async def mock_groq(messages, **kwargs):
+            captured_msgs.extend(messages)
+            return ("Maaf bro, pencarian lagi gangguan.", "stop")
+
+        ai.call_groq = AsyncMock(side_effect=mock_groq)
+
+        orig_msgs = [{"role": "user", "content": "berita terbaru hari ini?"}]
+        res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
+
+        self.assertEqual(provider, "Groq-Primary")
+        self.assertIn("Maaf bro", res)
+        self.assertIn("Pencarian internet sedang gagal", captured_msgs[-1]["content"])
+        # Pastikan list asli tidak ikut termutasi
+        self.assertNotIn("Pencarian internet sedang gagal", orig_msgs[0]["content"])
+
+        await ai.close()
+
     async def test_disabled_tiers(self):
         ai = AIService()
         # Mode mendalam (use_reasoning=True): nonaktifkan Google-Gemini, harus lanjut ke Groq-Secondary

@@ -166,6 +166,7 @@ class AIService:
         model: Optional[str] = None,
         max_tokens: int = 400,
         use_reasoning: bool = False,
+        use_search: bool = False,
         timeout: int = 8,
     ) -> Tuple[str, str]:
         if not self.gemini_key:
@@ -192,6 +193,8 @@ class AIService:
             "contents": contents,
             "generationConfig": gen_config
         }
+        if use_search:
+            payload["tools"] = [{"google_search": {}}]
         if system_instruction:
             payload["systemInstruction"] = {
                 "parts": [{"text": system_instruction}]
@@ -222,6 +225,7 @@ class AIService:
         system_instruction: str,
         max_tokens: int = 400,
         use_reasoning: bool = False,
+        use_search: bool = False,
         timeout: int = 8,
     ) -> Tuple[str, str]:
         models = [self.gemini_main]
@@ -230,9 +234,10 @@ class AIService:
 
         last_error: Optional[Exception] = None
         for model_name in models:
-            rem = self._is_circuit_open(model_name)
+            cb_key = f"{model_name}:search" if use_search else model_name
+            rem = self._is_circuit_open(cb_key)
             if rem is not None:
-                self._log_info("AI_SKIP", f"Model {model_name} sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
+                self._log_info("AI_SKIP", f"Model {cb_key} sedang cooldown 429/503 ({rem} detik tersisa), melompati...")
                 continue
 
             try:
@@ -242,11 +247,12 @@ class AIService:
                     model=model_name,
                     max_tokens=max_tokens,
                     use_reasoning=use_reasoning,
+                    use_search=use_search,
                     timeout=timeout,
                 )
             except Exception as e:
                 last_error = e
-                self._record_circuit_failure("Google-Gemini", model_name, e, "AI_GEMINI_FAIL")
+                self._record_circuit_failure("Google-Gemini", cb_key, e, "AI_GEMINI_FAIL")
 
         raise last_error or RuntimeError("Semua model Google-Gemini sedang cooldown 429/503.")
 
@@ -322,7 +328,18 @@ class AIService:
             finish_reason = choices[0].get("finish_reason", "stop")
             return content, finish_reason
 
-    # --- ORKESTRATOR FALLBACK 3-TIER DINAMIS DENGAN CIRCUIT BREAKER ---
+    # --- ORKESTRATOR FALLBACK 3-MODE DINAMIS DENGAN CIRCUIT BREAKER ---
+    @staticmethod
+    def _with_search_failed_note(openai_messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
+        copied = [dict(m) for m in openai_messages]
+        for msg in reversed(copied):
+            if msg.get("role") == "user":
+                msg["content"] = f"{msg.get('content', '')}\n\n{note}".strip()
+                return copied
+        copied.append({"role": "user", "content": note})
+        return copied
+
     async def ask_with_fallback(
         self,
         openai_messages: List[Dict[str, str]],
@@ -330,19 +347,63 @@ class AIService:
         system_instruction: str,
         max_tokens: int = 400,
         use_reasoning: bool = False,
+        use_search: bool = False,
     ) -> Tuple[str, str, str]:
         """
-        Mengeksekusi pipeline 3-tier dinamis berdasarkan kebutuhan reasoning:
-        - use_reasoning=False (Mode Ringan):
-          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low, timeout 8s)
-          2. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite, thinkingLevel: low, timeout 8s)
-          3. OpenRouter     (google/gemma-4-31b-it:free, timeout 10s)
-        - use_reasoning=True (Mode Mendalam, timeout 18s):
-          1. Google-Gemini  (gemini-3.5-flash-lite -> 3.1-flash-lite, thinkingLevel: medium, floor 2048)
-          2. Groq-Secondary (openai/gpt-oss-120b, reasoning_effort: medium, floor 2048)
-          3. OpenRouter     (google/gemma-4-31b-it:free)
+        Mengeksekusi pipeline 3-mode dinamis:
+        - Mode 1 Ringan (use_reasoning=False, use_search=False, timeout 8s/10s):
+          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low)
+          2. Google-Gemini  (3.5 -> 3.1, thinkingLevel: low)
+          3. OpenRouter     (gemma-4-31b-it:free)
+        - Mode 2 Mendalam (use_reasoning=True, use_search=False, timeout 18s):
+          1. Google-Gemini  (3.5 -> 3.1, thinkingLevel: medium, floor 2048)
+          2. Groq-Secondary (gpt-oss-120b, reasoning_effort: medium, floor 2048)
+          3. OpenRouter     (gemma-4-31b-it:free)
+        - Mode 3 Live Search (use_search=True, timeout 18s):
+          1. Google-Gemini + Search (3.5 -> 3.1, tools: google_search)
+          2. Groq (tanpa search + catatan gagal search)
+          3. OpenRouter (tanpa search + catatan gagal search)
         """
-        if use_reasoning:
+        if use_search:
+            req_timeout = 18
+            fallback_msgs = self._with_search_failed_note(openai_messages)
+            groq_tier_name = "Groq-Secondary" if use_reasoning else "Groq-Primary"
+            groq_target_model = self.groq_fallback_model if use_reasoning else self.groq_model
+            pipeline = [
+                (
+                    "Google-Gemini",
+                    None,
+                    lambda: self.call_gemini_with_fallback(
+                        gemini_contents,
+                        system_instruction,
+                        max_tokens=max_tokens,
+                        use_reasoning=use_reasoning,
+                        use_search=True,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    groq_tier_name,
+                    groq_target_model,
+                    lambda: self.call_groq(
+                        fallback_msgs,
+                        model=groq_target_model,
+                        max_tokens=max_tokens,
+                        use_reasoning=use_reasoning,
+                        timeout=req_timeout,
+                    ),
+                ),
+                (
+                    "OpenRouter",
+                    self.openrouter_model,
+                    lambda: self.call_openrouter(
+                        fallback_msgs,
+                        max_tokens=max(max_tokens, 2048) if use_reasoning else max_tokens,
+                        timeout=req_timeout,
+                    ),
+                ),
+            ]
+        elif use_reasoning:
             req_timeout = 18
             pipeline = [
                 (
@@ -353,6 +414,7 @@ class AIService:
                         system_instruction,
                         max_tokens=max_tokens,
                         use_reasoning=True,
+                        use_search=False,
                         timeout=req_timeout,
                     ),
                 ),
@@ -398,6 +460,7 @@ class AIService:
                         system_instruction,
                         max_tokens=max_tokens,
                         use_reasoning=False,
+                        use_search=False,
                         timeout=8,
                     ),
                 ),

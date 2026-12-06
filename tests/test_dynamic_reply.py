@@ -71,6 +71,7 @@ class TestDynamicReply(unittest.TestCase):
     def test_finalize_not_truncated_is_unchanged(self):
         self.assertEqual(finalize_reply("Halo bro", "stop"), "Halo bro")
         self.assertEqual(finalize_reply("<think>cek</think>Halo bro", "stop"), "Halo bro")
+        self.assertEqual(finalize_reply("Info terbaru sudah rilis kemarin [1] [2, 3].", "stop"), "Info terbaru sudah rilis kemarin.")
 
     def test_finalize_trims_to_last_sentence(self):
         text = "Kalimat pertama lengkap. Kalimat kedua juga lengkap. Kalimat ketiga yang terpot"

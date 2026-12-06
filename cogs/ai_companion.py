@@ -2,7 +2,7 @@
 import os
 import re
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
 
 import discord
@@ -25,6 +25,17 @@ REASONING_KEYWORDS = (
     "kenapa", "mengapa", "step by step", "langkah", "kode", "code",
     "error", "bug", "debug", "bandingkan", "bandingin",
     "benar", "bener", "beneran", "fakta", "valid", "betul",
+)
+SEARCH_KEYWORDS = (
+    "terbaru", "hari ini", "kemarin", "lusa", "rilis", "patch",
+    "update", "berita", "viral", "jadwal", "skor", "harga sekarang",
+    "cek google", "cari info", "sekarang",
+)
+
+_ID_DAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+_ID_MONTHS = (
+    "", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember",
 )
 
 
@@ -50,9 +61,11 @@ class AICompanionCog(commands.Cog):
         self.context_max_age_minutes = int(os.getenv("CONTEXT_MAX_AGE_MINUTES", "60"))
         self.user_cooldown = int(os.getenv("USER_COOLDOWN_SECONDS", "8"))
         self.channel_cooldown = int(os.getenv("CHANNEL_COOLDOWN_SECONDS", "3"))
+        self.search_cooldown = int(os.getenv("SEARCH_COOLDOWN_SECONDS", "20"))
 
         self.user_last_req: Dict[Tuple[int, int], float] = {}
         self.channel_last_req: Dict[int, float] = defaultdict(float)
+        self.channel_last_search: Dict[int, float] = defaultdict(float)
         self._cleanup_counter = 0
 
     def cog_unload(self):
@@ -286,7 +299,25 @@ Jawaban ringkas, padat, dan ramah.
                         or is_short_followup_on_long
                     )
 
-                    prompt_with_hint = append_length_hint(prompt, profile)
+                    # Deteksi kebutuhan Live Search + Cooldown per channel (anti-drain kuota)
+                    use_search = (
+                        len(raw_text.split()) > 2
+                        and any(k in raw_text for k in SEARCH_KEYWORDS)
+                    )
+                    if use_search:
+                        now_ts = datetime.now(timezone.utc).timestamp()
+                        if now_ts - self.channel_last_search[message.channel.id] < self.search_cooldown:
+                            use_search = False
+                        else:
+                            self.channel_last_search[message.channel.id] = now_ts
+
+                    effective_prompt = prompt
+                    if use_search:
+                        wib_now = datetime.now(timezone(timedelta(hours=7)))
+                        wib_str = f"{_ID_DAYS[wib_now.weekday()]}, {wib_now.day} {_ID_MONTHS[wib_now.month]} {wib_now.year} WIB"
+                        effective_prompt = f"{prompt}\n[Info waktu saat ini: {wib_str}]".strip()
+
+                    prompt_with_hint = append_length_hint(effective_prompt, profile)
                     sys_inst = build_system_prompt(bot_name)
 
                     openai_msgs, gemini_contents, _ = await self.build_turns(
@@ -301,6 +332,7 @@ Jawaban ringkas, padat, dan ramah.
                         sys_inst,
                         max_tokens=profile.max_tokens,
                         use_reasoning=use_reasoning,
+                        use_search=use_search,
                     )
 
                     final_answer = finalize_reply(answer, finish_reason)
@@ -309,7 +341,7 @@ Jawaban ringkas, padat, dan ramah.
                     if logger:
                         logger.info(
                             "AI_DYNAMIC_REPLY",
-                            f"intent={intent} reasoning={use_reasoning} provider={provider} finish={finish_reason} chars={len(final_answer)}",
+                            f"intent={intent} reasoning={use_reasoning} search={use_search} provider={provider} finish={finish_reason} chars={len(final_answer)}",
                             guild_id=message.guild.id if message.guild else None,
                             user_id=message.author.id
                         )
