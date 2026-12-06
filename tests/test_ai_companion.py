@@ -341,8 +341,15 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(imgs[0]["url"], "https://cdn.example.com/rtx-5090.jpg")
 
         # Simulasi HEAD check gagal (403/timeout) -> bot harus tetap membalas teks tanpa error (fail-silent)
+        # dan menerima catatan bahwa gambar tidak berhasil dilampirkan
         ai.validate_image_url = AsyncMock(return_value=None)
-        ai.call_groq = AsyncMock(return_value=("RTX 5090 udah rilis bro!", "stop"))
+        captured_fail_msgs = []
+
+        async def mock_groq_fail(messages, **kwargs):
+            captured_fail_msgs.extend(messages)
+            return ("RTX 5090 udah rilis bro!", "stop")
+
+        ai.call_groq = AsyncMock(side_effect=mock_groq_fail)
 
         with patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test"}):
             reply, _, provider, img_meta = await ai.ask_with_fallback(
@@ -358,6 +365,32 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider, "Groq-Primary")
         self.assertEqual(reply, "RTX 5090 udah rilis bro!")
         self.assertIsNone(img_meta)
+        self.assertIn("Gambar tidak berhasil dilampirkan", captured_fail_msgs[-1]["content"])
+
+        # Simulasi HEAD check berhasil + use_search=False & want_image=True -> LLM tahu gambar SUDAH DILAMPIRKAN
+        ai.search_duckduckgo_images = AsyncMock(return_value=[{"url": "https://cdn.example.com/rtx-5090.jpg", "description": "RTX 5090"}])
+        ai.validate_image_url = AsyncMock(return_value={"url": "https://cdn.example.com/rtx-5090.jpg", "domain": "cdn.example.com"})
+        captured_ok_msgs = []
+
+        async def mock_groq_ok(messages, **kwargs):
+            captured_ok_msgs.extend(messages)
+            return ("Nih tampilannya di bawah bro!", "stop")
+
+        ai.call_groq = AsyncMock(side_effect=mock_groq_ok)
+
+        reply2, _, _, img_meta2 = await ai.ask_with_fallback(
+            [{"role": "user", "content": "tunjukin gambar rtx 5090 dong"}],
+            [],
+            "sys",
+            use_search=False,
+            want_image=True,
+            strict_image_relevance=False,
+            return_media=True,
+        )
+        self.assertEqual(reply2, "Nih tampilannya di bawah bro!")
+        self.assertIsNotNone(img_meta2)
+        self.assertIn("SUDAH DILAMPIRKAN", captured_ok_msgs[-1]["content"])
+        self.assertIn("JANGAN mengarang detail visual spesifik", captured_ok_msgs[-1]["content"])
 
         await ai.close()
 

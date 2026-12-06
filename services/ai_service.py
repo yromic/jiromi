@@ -737,6 +737,8 @@ class AIService:
 
         if use_search or want_image:
             query = self._extract_search_query(openai_messages)
+            notes: List[str] = []
+
             if use_search:
                 search_res, image_meta = await self.search_web_with_media(
                     query,
@@ -744,13 +746,14 @@ class AIService:
                     strict_relevance=strict_image_relevance,
                 )
                 if search_res:
-                    note = (
+                    notes.append(
                         f"[Hasil pencarian web terbaru:\n{search_res}\n"
                         "Gunakan informasi di atas untuk menjawab dengan gaya santai Jiromi, jangan copy-paste kaku.]"
                     )
                 else:
-                    note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
-                eff_openai, eff_gemini = self._inject_search_context(openai_messages, gemini_contents, note)
+                    notes.append(
+                        "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
+                    )
             elif want_image:
                 raw_imgs = await self.search_duckduckgo_images(query)
                 filtered = self._select_image_candidates(query, raw_imgs, strict_relevance=strict_image_relevance)
@@ -760,6 +763,21 @@ class AIService:
                         if valid:
                             image_meta = valid
                             break
+
+            if image_meta is not None:
+                notes.append(
+                    "[Catatan sistem: Sebuah gambar relevan SUDAH DILAMPIRKAN tepat di bawah jawabanmu. "
+                    "JANGAN bilang kamu tidak bisa mengirim/menunjukkan gambar (langsung rujuk saja seperti 'nih tampilannya di bawah'). "
+                    "Namun JANGAN mengarang detail visual spesifik dari piksel gambar tersebut; jelaskan informasinya berdasarkan fakta teks saja.]"
+                )
+            elif want_image:
+                notes.append(
+                    "[Catatan sistem: Gambar tidak berhasil dilampirkan. "
+                    "Jawab lewat deskripsi teks saja dan jangan mengarang seolah ada gambar di bawah.]"
+                )
+
+            if notes:
+                eff_openai, eff_gemini = self._inject_search_context(openai_messages, gemini_contents, "\n".join(notes))
 
         if use_reasoning:
             req_timeout = 18
