@@ -31,6 +31,14 @@ SEARCH_KEYWORDS = (
     "update", "berita", "viral", "jadwal", "skor", "harga sekarang",
     "cek google", "cari info", "sekarang",
 )
+EXPLICIT_IMAGE_KEYWORDS = (
+    "gambar", "foto", "liatin", "tunjukin", "lihatin", "bentuknya",
+    "tampilan", "wujud", "meme", "bukti", "screenshot", "ss",
+)
+AUTO_EVIDENCE_KEYWORDS = (
+    "rilis", "berita", "viral", "terbaru", "patch", "update",
+    "skor", "jadwal", "karakter", "agent", "hero", "hp", "gpu", "vga",
+)
 
 _ID_DAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 _ID_MONTHS = (
@@ -62,10 +70,12 @@ class AICompanionCog(commands.Cog):
         self.user_cooldown = int(os.getenv("USER_COOLDOWN_SECONDS", "8"))
         self.channel_cooldown = int(os.getenv("CHANNEL_COOLDOWN_SECONDS", "3"))
         self.search_cooldown = int(os.getenv("SEARCH_COOLDOWN_SECONDS", "20"))
+        self.image_cooldown = int(os.getenv("IMAGE_COOLDOWN_SECONDS", "30"))
 
         self.user_last_req: Dict[Tuple[int, int], float] = {}
         self.channel_last_req: Dict[int, float] = defaultdict(float)
         self.channel_last_search: Dict[int, float] = defaultdict(float)
+        self.channel_last_image: Dict[int, float] = defaultdict(float)
         self._cleanup_counter = 0
 
     def cog_unload(self):
@@ -300,9 +310,14 @@ Jawaban ringkas, padat, dan ramah.
                     )
 
                     # Deteksi kebutuhan Live Search + Cooldown per channel (anti-drain kuota)
+                    word_count = len(raw_text.split())
+                    explicit_image = (
+                        word_count > 2
+                        and any(re.search(rf"\b{re.escape(k)}\b", raw_text) for k in EXPLICIT_IMAGE_KEYWORDS)
+                    )
                     use_search = (
-                        len(raw_text.split()) > 2
-                        and any(k in raw_text for k in SEARCH_KEYWORDS)
+                        word_count > 2
+                        and (any(k in raw_text for k in SEARCH_KEYWORDS) or explicit_image)
                     )
                     if use_search:
                         now_ts = datetime.now(timezone.utc).timestamp()
@@ -310,6 +325,21 @@ Jawaban ringkas, padat, dan ramah.
                             use_search = False
                         else:
                             self.channel_last_search[message.channel.id] = now_ts
+
+                    # Deteksi Auto Visual Evidence (0-token image attachment)
+                    auto_evidence = (
+                        use_search
+                        and any(re.search(rf"\b{re.escape(k)}\b", raw_text) for k in AUTO_EVIDENCE_KEYWORDS)
+                    )
+                    want_image = explicit_image or auto_evidence
+                    if want_image and message.guild and message.guild.me:
+                        perms = message.channel.permissions_for(message.guild.me)
+                        if not perms.embed_links:
+                            want_image = False
+                    if want_image:
+                        now_img_ts = datetime.now(timezone.utc).timestamp()
+                        if now_img_ts - self.channel_last_image[message.channel.id] < self.image_cooldown:
+                            want_image = False
 
                     effective_prompt = prompt
                     if use_search:
@@ -326,14 +356,20 @@ Jawaban ringkas, padat, dan ramah.
                         system_instruction=sys_inst
                     )
 
-                    answer, finish_reason, provider = await self.ai.ask_with_fallback(
+                    answer, finish_reason, provider, image_meta = await self.ai.ask_with_fallback(
                         openai_msgs,
                         gemini_contents,
                         sys_inst,
                         max_tokens=profile.max_tokens,
                         use_reasoning=use_reasoning,
                         use_search=use_search,
+                        want_image=want_image,
+                        strict_image_relevance=not explicit_image,
+                        return_media=True,
                     )
+
+                    if image_meta:
+                        self.channel_last_image[message.channel.id] = datetime.now(timezone.utc).timestamp()
 
                     final_answer = finalize_reply(answer, finish_reason)
 
@@ -341,17 +377,28 @@ Jawaban ringkas, padat, dan ramah.
                     if logger:
                         logger.info(
                             "AI_DYNAMIC_REPLY",
-                            f"intent={intent} reasoning={use_reasoning} search={use_search} provider={provider} finish={finish_reason} chars={len(final_answer)}",
+                            f"intent={intent} reasoning={use_reasoning} search={use_search} image={bool(image_meta)} provider={provider} finish={finish_reason} chars={len(final_answer)}",
                             guild_id=message.guild.id if message.guild else None,
                             user_id=message.author.id
                         )
 
+                    embed = None
+                    if image_meta and image_meta.get("url"):
+                        embed = discord.Embed(color=discord.Color.dark_embed())
+                        embed.set_image(url=image_meta["url"])
+                        if image_meta.get("domain"):
+                            embed.set_footer(text=f"Sumber: {image_meta['domain']}")
+
                     chunks = split_discord_message(final_answer, limit=1900)
                     if chunks:
                         safe = discord.AllowedMentions.none()
-                        await message.reply(chunks[0], allowed_mentions=safe, mention_author=False)
-                        for part in chunks[1:]:
-                            await message.channel.send(part, allowed_mentions=safe)
+                        if len(chunks) == 1:
+                            await message.reply(chunks[0], embed=embed, allowed_mentions=safe, mention_author=False)
+                        else:
+                            await message.reply(chunks[0], allowed_mentions=safe, mention_author=False)
+                            for part in chunks[1:-1]:
+                                await message.channel.send(part, allowed_mentions=safe)
+                            await message.channel.send(chunks[-1], embed=embed, allowed_mentions=safe)
 
                 else:
                     # Jalur Legacy Fallback

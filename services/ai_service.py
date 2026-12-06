@@ -1,12 +1,28 @@
 # services/ai_service.py
 import asyncio
+import ipaddress
 import os
 import re
 import time
+from urllib.parse import urlparse
 import aiohttp
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from utils.dynamic_reply import strip_thinking_tags
+
+_BAD_IMAGE_SUBSTRINGS = (
+    "logo", "icon", "favicon", "avatar", "sprite", "placeholder",
+    "default-", "blank", "pixel", "1x1", "ads", "badge", "emoji", "spinner",
+)
+_BAD_IMAGE_EXTS = (".svg", ".ico", ".avif", ".tiff", ".bmp")
+_NSFW_WORDS = ("nsfw", "porn", "xxx", "hentai", "xvideos", "pornhub", "onlyfans")
+_QUERY_STOPWORDS = {
+    "yang", "apa", "dong", "bro", "terbaru", "hari", "ini", "kemarin", "lusa",
+    "sekarang", "tolong", "coba", "kasih", "tau", "tahu", "gambar", "foto",
+    "liatin", "tunjukin", "lihatin", "bentuknya", "tampilan", "wujud", "bukti",
+    "cari", "info", "cek", "google", "tentang", "soal", "dari", "dan", "atau",
+    "buat", "kayak", "gimana", "bagaimana", "meme", "screenshot",
+}
 
 
 class AIService:
@@ -324,16 +340,123 @@ class AIService:
             finish_reason = choices[0].get("finish_reason", "stop")
             return content, finish_reason
 
-    # --- SEARCH: 3-TIER WEB SEARCH (TAVILY -> EXA -> DUCKDUCKGO) ---
-    async def search_tavily(self, query: str, max_results: int = 3) -> Optional[str]:
+    # --- SEARCH: 3-TIER WEB SEARCH (TAVILY -> EXA -> DUCKDUCKGO) & VISUAL EVIDENCE ---
+    @staticmethod
+    def _is_safe_image_url(url: str) -> bool:
+        """Validasi keamanan URL gambar: wajib HTTPS, anti-SSRF, anti-sampah & anti-NSFW."""
+        if not url or len(url) > 1000:
+            return False
+        try:
+            parsed = urlparse(url.strip())
+        except Exception:
+            return False
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            return False
+
+        host = (parsed.hostname or "").lower()
+        if not host or host == "localhost" or host.endswith((".local", ".internal")):
+            return False
+
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        except ValueError:
+            pass
+
+        lower_url = url.lower()
+        path_lower = (parsed.path or "").lower()
+        if any(ext in path_lower for ext in _BAD_IMAGE_EXTS):
+            return False
+        if any(bad in lower_url for bad in _BAD_IMAGE_SUBSTRINGS):
+            return False
+        if any(nsfw in lower_url for nsfw in _NSFW_WORDS):
+            return False
+        return True
+
+    @staticmethod
+    def _extract_keywords(query: str) -> set[str]:
+        tokens = re.findall(r"[a-z0-9]+", (query or "").lower())
+        return {t for t in tokens if len(t) >= 3 and t not in _QUERY_STOPWORDS}
+
+    @classmethod
+    def _select_image_candidates(
+        cls,
+        query: str,
+        candidates: List[Dict[str, str]],
+        strict_relevance: bool = True,
+        text_domains: Optional[set[str]] = None,
+    ) -> List[Dict[str, str]]:
+        keywords = cls._extract_keywords(query)
+        scored: List[Tuple[int, int, Dict[str, str]]] = []
+        seen_urls: set[str] = set()
+
+        for idx, cand in enumerate(candidates):
+            url = (cand.get("url") or "").strip()
+            if not url or url in seen_urls or not cls._is_safe_image_url(url):
+                continue
+            seen_urls.add(url)
+
+            desc = (cand.get("description") or "").lower()
+            if any(nsfw in desc for nsfw in _NSFW_WORDS):
+                continue
+
+            domain = (urlparse(url).hostname or "").lower()
+            score = sum(1 for kw in keywords if kw in desc or kw in url.lower())
+            if text_domains and domain in text_domains:
+                score += 1
+
+            if strict_relevance and keywords and score == 0:
+                continue
+
+            scored.append((score, -idx, {"url": url, "description": cand.get("description", ""), "domain": domain}))
+
+        scored.sort(reverse=True)
+        return [item[2] for item in scored[:3]]
+
+    async def validate_image_url(self, url: str) -> Optional[Dict[str, str]]:
+        """Lakukan HEAD request ringan untuk memastikan gambar hidup & bisa di-embed Discord."""
+        if not self._is_safe_image_url(url):
+            return None
+        try:
+            session = await self.get_session()
+            async with session.head(
+                url,
+                allow_redirects=True,
+                max_redirects=2,
+                timeout=aiohttp.ClientTimeout(total=2.0),
+                headers={"User-Agent": "DiscordBot/1.0"},
+            ) as resp:
+                final_url = str(resp.url)
+                if resp.status != 200 or not self._is_safe_image_url(final_url):
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if not ctype.startswith("image/") or "svg" in ctype:
+                    return None
+                cl_raw = resp.headers.get("Content-Length")
+                if cl_raw and cl_raw.isdigit():
+                    cl = int(cl_raw)
+                    if cl < 5_000 or cl > 15_000_000:
+                        return None
+                domain = (urlparse(final_url).hostname or "").lower()
+                return {"url": final_url, "domain": domain}
+        except Exception:
+            return None
+
+    async def search_tavily(
+        self,
+        query: str,
+        max_results: int = 3,
+        include_images: bool = False,
+    ) -> Union[Optional[str], Tuple[Optional[str], List[Dict[str, str]]]]:
         api_key = os.getenv("TAVILY_API_KEY", "").strip()
         if not api_key:
             self._log_info("AI_SEARCH_SKIP", "Tavily dilewati: TAVILY_API_KEY tidak ditemukan.")
-            return None
+            return (None, []) if include_images else None
 
         clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
         if not clean_query:
-            return None
+            return (None, []) if include_images else None
 
         session = await self.get_session()
         url = "https://api.tavily.com/search"
@@ -341,12 +464,15 @@ class AIService:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
+        payload: Dict[str, Any] = {
             "query": clean_query[:400],
             "search_depth": "basic",
             "max_results": max_results,
             "include_answer": True,
         }
+        if include_images:
+            payload["include_images"] = True
+            payload["include_image_descriptions"] = True
 
         async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
             if resp.status != 200:
@@ -366,7 +492,45 @@ class AIService:
                 lines.append(f"- {title}: {snippet}")
 
         formatted = "\n".join(lines).strip()
-        return formatted[:1200] if formatted else None
+        text_res = formatted[:1200] if formatted else None
+
+        if not include_images:
+            return text_res
+
+        img_candidates: List[Dict[str, str]] = []
+        for img in (data.get("images") or []):
+            if isinstance(img, str):
+                img_candidates.append({"url": img, "description": ""})
+            elif isinstance(img, dict):
+                img_candidates.append({
+                    "url": img.get("url") or "",
+                    "description": img.get("description") or "",
+                })
+        return text_res, img_candidates
+
+    async def search_duckduckgo_images(self, query: str, max_results: int = 3) -> List[Dict[str, str]]:
+        clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
+        if not clean_query:
+            return []
+        try:
+            from ddgs import DDGS
+
+            def _run_ddg_images():
+                return list(DDGS().images(clean_query[:400], max_results=max_results, safesearch="on"))
+
+            results = await asyncio.wait_for(asyncio.to_thread(_run_ddg_images), timeout=6)
+            candidates: List[Dict[str, str]] = []
+            for item in (results or [])[:max_results]:
+                img_url = (item.get("image") or "").strip()
+                if img_url:
+                    candidates.append({
+                        "url": img_url,
+                        "description": (item.get("title") or "").strip(),
+                    })
+            return candidates
+        except Exception as e:
+            self._log_error("AI_IMAGE_SEARCH_ERROR", "DuckDuckGo image search gagal", error_obj=e)
+            return []
 
     async def search_exa(self, query: str, max_results: int = 3) -> Optional[str]:
         api_key = os.getenv("EXA_API_KEY", "").strip()
@@ -429,14 +593,31 @@ class AIService:
         formatted = "\n".join(lines).strip()
         return formatted[:1200] if formatted else None
 
-    async def search_web(self, query: str) -> Optional[str]:
-        """Orkestrator 3-Tier Web Search Fallback: Tavily -> Exa -> DuckDuckGo."""
+    async def search_web_with_media(
+        self,
+        query: str,
+        want_image: bool = False,
+        strict_relevance: bool = True,
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Orkestrator 3-Tier Web Search + Auto Visual Evidence (0-token image selection)."""
         clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
         if not clean_query:
-            return None
+            return None, None
+
+        text_result: Optional[str] = None
+        raw_images: List[Dict[str, str]] = []
+
+        async def _tavily_caller():
+            if want_image:
+                res = await self.search_tavily(clean_query, include_images=True)
+                if isinstance(res, tuple):
+                    return res
+                return res, []
+            res = await self.search_tavily(clean_query)
+            return res, []
 
         search_tiers = [
-            ("Tavily", "search:tavily", lambda: self.search_tavily(clean_query)),
+            ("Tavily", "search:tavily", _tavily_caller),
             ("Exa", "search:exa", lambda: self.search_exa(clean_query)),
             ("DuckDuckGo", "search:duckduckgo", lambda: self.search_duckduckgo(clean_query)),
         ]
@@ -449,18 +630,42 @@ class AIService:
 
             try:
                 self._log_info("AI_SEARCH_DISPATCH", f"Mencari via {provider}...")
-                result = await caller()
-                if result and result.strip():
-                    clean_res = result.strip()[:1200]
-                    self._log_info("AI_SEARCH_SUCCESS", f"provider={provider} chars={len(clean_res)}")
-                    return clean_res
+                raw_out = await caller()
+                if provider == "Tavily" and isinstance(raw_out, tuple):
+                    res_text, imgs = raw_out
+                    if imgs:
+                        raw_images.extend(imgs)
+                else:
+                    res_text = raw_out
+
+                if res_text and res_text.strip():
+                    text_result = res_text.strip()[:1200]
+                    self._log_info("AI_SEARCH_SUCCESS", f"provider={provider} chars={len(text_result)}")
+                    break
             except Exception as e:
                 err_upper = str(e).upper()
                 if "429" in err_upper or "432" in err_upper or "503" in err_upper or "UNAVAILABLE" in err_upper:
                     self._circuit_breakers[cb_key] = time.time() + 60.0
                 self._log_error("AI_SEARCH_ERROR", f"provider={provider}", error_obj=e)
 
-        return None
+        selected_image: Optional[Dict[str, str]] = None
+        if want_image:
+            if not raw_images:
+                raw_images = await self.search_duckduckgo_images(clean_query)
+            filtered = self._select_image_candidates(clean_query, raw_images, strict_relevance=strict_relevance)
+            if filtered:
+                checks = await asyncio.gather(*(self.validate_image_url(c["url"]) for c in filtered))
+                for valid in checks:
+                    if valid:
+                        selected_image = valid
+                        break
+
+        return text_result, selected_image
+
+    async def search_web(self, query: str) -> Optional[str]:
+        """Orkestrator 3-Tier Web Search Fallback: Tavily -> Exa -> DuckDuckGo."""
+        text_res, _ = await self.search_web_with_media(query, want_image=False)
+        return text_res
 
     # --- ORKESTRATOR FALLBACK 3-TIER DINAMIS DENGAN TAVILY SEARCH ---
     @staticmethod
@@ -518,33 +723,43 @@ class AIService:
         max_tokens: int = 400,
         use_reasoning: bool = False,
         use_search: bool = False,
-    ) -> Tuple[str, str, str]:
+        want_image: bool = False,
+        strict_image_relevance: bool = True,
+        return_media: bool = False,
+    ) -> Union[Tuple[str, str, str], Tuple[str, str, str, Optional[Dict[str, str]]]]:
         """
-        Mengeksekusi pipeline 3-tier dinamis dengan opsional Tavily Web Search:
-        - Jika use_search=True: ambil hasil Tavily (atau catatan gagal) lalu sisipkan ke konteks.
-        - Jika use_reasoning=False:
-          1. Groq-Primary   (qwen/qwen3.8-27b, reasoning_effort: low, timeout 8s)
-          2. Google-Gemini  (3.5 -> 3.1, thinkingLevel: low, timeout 8s)
-          3. OpenRouter     (gemma-4-31b-it:free, timeout 10s)
-        - Jika use_reasoning=True (timeout 18s):
-          1. Google-Gemini  (3.5 -> 3.1, thinkingLevel: medium, floor 2048)
-          2. Groq-Secondary (gpt-oss-120b, reasoning_effort: medium, floor 2048)
-          3. OpenRouter     (gemma-4-31b-it:free)
+        Mengeksekusi pipeline 3-tier dinamis dengan opsional Tavily/Exa/DDG Web Search
+        dan Auto Visual Evidence (0-token image selection).
         """
         eff_openai = openai_messages
         eff_gemini = gemini_contents
+        image_meta: Optional[Dict[str, str]] = None
 
-        if use_search:
+        if use_search or want_image:
             query = self._extract_search_query(openai_messages)
-            search_res = await self.search_web(query)
-            if search_res:
-                note = (
-                    f"[Hasil pencarian web terbaru:\n{search_res}\n"
-                    "Gunakan informasi di atas untuk menjawab dengan gaya santai Jiromi, jangan copy-paste kaku.]"
+            if use_search:
+                search_res, image_meta = await self.search_web_with_media(
+                    query,
+                    want_image=want_image,
+                    strict_relevance=strict_image_relevance,
                 )
-            else:
-                note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
-            eff_openai, eff_gemini = self._inject_search_context(openai_messages, gemini_contents, note)
+                if search_res:
+                    note = (
+                        f"[Hasil pencarian web terbaru:\n{search_res}\n"
+                        "Gunakan informasi di atas untuk menjawab dengan gaya santai Jiromi, jangan copy-paste kaku.]"
+                    )
+                else:
+                    note = "[Catatan sistem: Pencarian internet sedang gagal. Jangan mengarang info/berita terbaru; akui santai kalau tidak tahu.]"
+                eff_openai, eff_gemini = self._inject_search_context(openai_messages, gemini_contents, note)
+            elif want_image:
+                raw_imgs = await self.search_duckduckgo_images(query)
+                filtered = self._select_image_candidates(query, raw_imgs, strict_relevance=strict_image_relevance)
+                if filtered:
+                    checks = await asyncio.gather(*(self.validate_image_url(c["url"]) for c in filtered))
+                    for valid in checks:
+                        if valid:
+                            image_meta = valid
+                            break
 
         if use_reasoning:
             req_timeout = 18
@@ -639,6 +854,8 @@ class AIService:
                     raise RuntimeError("Penyedia mengembalikan teks kosong.")
 
                 self._log_info("AI_SUCCESS", f"Berhasil dijawab oleh penyedia: {name} (finish: {finish_reason})")
+                if return_media:
+                    return content.strip(), finish_reason, name, image_meta
                 return content.strip(), finish_reason, name
 
             except Exception as e:

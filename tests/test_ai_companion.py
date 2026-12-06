@@ -279,6 +279,88 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
 
         await ai.close()
 
+    async def test_image_safety_and_relevance_filters(self):
+        # Safety / Anti-SSRF / Bad-pattern checks
+        self.assertFalse(AIService._is_safe_image_url("http://example.com/pic.jpg"))
+        self.assertFalse(AIService._is_safe_image_url("https://127.0.0.1/pic.png"))
+        self.assertFalse(AIService._is_safe_image_url("https://169.254.169.254/latest/meta-data"))
+        self.assertFalse(AIService._is_safe_image_url("https://example.com/vector.svg"))
+        self.assertFalse(AIService._is_safe_image_url("https://example.com/site-logo.png"))
+        self.assertFalse(AIService._is_safe_image_url("https://example.com/favicon.png"))
+        self.assertTrue(AIService._is_safe_image_url("https://cdn.example.com/valorant-skin.jpg"))
+
+        # Relevance filter (strict_relevance=True)
+        candidates = [
+            {"url": "https://example.com/unrelated-cat.jpg", "description": "Cute sleeping cat"},
+            {"url": "https://example.com/rtx-5090-card.jpg", "description": "NVIDIA RTX 5090 Founders Edition GPU"},
+        ]
+        selected = AIService._select_image_candidates("berita rilis rtx 5090 terbaru", candidates, strict_relevance=True)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["url"], "https://example.com/rtx-5090-card.jpg")
+
+        # Strict relevance rejects all when nothing matches
+        unmatched = AIService._select_image_candidates(
+            "berita rilis rtx 5090 terbaru",
+            [{"url": "https://example.com/random.jpg", "description": "Random sunset photo"}],
+            strict_relevance=True,
+        )
+        self.assertEqual(unmatched, [])
+
+    async def test_tavily_include_images_and_fail_silent_head_check(self):
+        ai = AIService()
+
+        class DummyTavilyResp:
+            status = 200
+
+            async def json(self):
+                return {
+                    "answer": "RTX 5090 resmi rilis.",
+                    "results": [{"title": "TechNews", "content": "RTX 5090 hadir dengan performa tinggi."}],
+                    "images": [
+                        {"url": "https://cdn.example.com/rtx-5090.jpg", "description": "Foto resmi RTX 5090"},
+                    ],
+                }
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class DummySession:
+            def post(self, url, headers=None, json=None, timeout=None):
+                return DummyTavilyResp()
+
+        ai.get_session = AsyncMock(return_value=DummySession())
+
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test"}):
+            text_res, imgs = await ai.search_tavily("rilis rtx 5090 terbaru", include_images=True)
+
+        self.assertIn("RTX 5090 resmi rilis.", text_res)
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0]["url"], "https://cdn.example.com/rtx-5090.jpg")
+
+        # Simulasi HEAD check gagal (403/timeout) -> bot harus tetap membalas teks tanpa error (fail-silent)
+        ai.validate_image_url = AsyncMock(return_value=None)
+        ai.call_groq = AsyncMock(return_value=("RTX 5090 udah rilis bro!", "stop"))
+
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test"}):
+            reply, _, provider, img_meta = await ai.ask_with_fallback(
+                [{"role": "user", "content": "berita rilis rtx 5090 terbaru"}],
+                [],
+                "sys",
+                use_search=True,
+                want_image=True,
+                strict_image_relevance=True,
+                return_media=True,
+            )
+
+        self.assertEqual(provider, "Groq-Primary")
+        self.assertEqual(reply, "RTX 5090 udah rilis bro!")
+        self.assertIsNone(img_meta)
+
+        await ai.close()
+
     async def test_disabled_tiers(self):
         ai = AIService()
         # Mode mendalam (use_reasoning=True): nonaktifkan Google-Gemini, harus lanjut ke Groq-Secondary
