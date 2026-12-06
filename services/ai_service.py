@@ -1,4 +1,5 @@
 # services/ai_service.py
+import asyncio
 import os
 import re
 import time
@@ -323,19 +324,15 @@ class AIService:
             finish_reason = choices[0].get("finish_reason", "stop")
             return content, finish_reason
 
-    # --- SEARCH: TAVILY WEB SEARCH API ---
+    # --- SEARCH: 3-TIER WEB SEARCH (TAVILY -> EXA -> DUCKDUCKGO) ---
     async def search_tavily(self, query: str, max_results: int = 3) -> Optional[str]:
         api_key = os.getenv("TAVILY_API_KEY", "").strip()
         if not api_key:
+            self._log_info("AI_SEARCH_SKIP", "Tavily dilewati: TAVILY_API_KEY tidak ditemukan.")
             return None
 
         clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
         if not clean_query:
-            return None
-
-        rem = self._is_circuit_open("tavily")
-        if rem is not None:
-            self._log_info("AI_SKIP", f"Tavily Search sedang cooldown ({rem} detik tersisa), melompati...")
             return None
 
         session = await self.get_session()
@@ -351,33 +348,119 @@ class AIService:
             "include_answer": True,
         }
 
-        try:
-            async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise RuntimeError(f"Tavily HTTP {resp.status}: {body[:200]}")
-                data = await resp.json()
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Tavily HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
 
-            lines: List[str] = []
-            answer = (data.get("answer") or "").strip()
-            if answer:
-                lines.append(f"Ringkasan: {answer}")
+        lines: List[str] = []
+        answer = (data.get("answer") or "").strip()
+        if answer:
+            lines.append(f"Ringkasan: {answer}")
 
-            for item in (data.get("results") or [])[:max_results]:
-                title = (item.get("title") or "Sumber").strip()
-                snippet = (item.get("content") or "").strip().replace("\n", " ")[:250]
-                if snippet:
-                    lines.append(f"- {title}: {snippet}")
+        for item in (data.get("results") or [])[:max_results]:
+            title = (item.get("title") or "Sumber").strip()
+            snippet = (item.get("content") or "").strip().replace("\n", " ")[:250]
+            if snippet:
+                lines.append(f"- {title}: {snippet}")
 
-            formatted = "\n".join(lines).strip()
-            return formatted[:1200] if formatted else None
+        formatted = "\n".join(lines).strip()
+        return formatted[:1200] if formatted else None
 
-        except Exception as e:
-            err_upper = str(e).upper()
-            if "429" in err_upper or "432" in err_upper or "503" in err_upper or "UNAVAILABLE" in err_upper:
-                self._circuit_breakers["tavily"] = time.time() + 60.0
-            self._log_error("AI_SEARCH_ERROR", "Gagal memanggil Tavily Search API", error_obj=e)
+    async def search_exa(self, query: str, max_results: int = 3) -> Optional[str]:
+        api_key = os.getenv("EXA_API_KEY", "").strip()
+        if not api_key:
+            self._log_info("AI_SEARCH_SKIP", "Exa dilewati: EXA_API_KEY tidak ditemukan.")
             return None
+
+        clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
+        if not clean_query:
+            return None
+
+        session = await self.get_session()
+        url = "https://api.exa.ai/search"
+        headers = {
+            "x-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "query": clean_query[:400],
+            "numResults": max_results,
+            "contents": {
+                "text": {"maxCharacters": 300}
+            },
+        }
+
+        async with session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Exa HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+
+        lines: List[str] = []
+        for item in (data.get("results") or [])[:max_results]:
+            title = (item.get("title") or "Sumber").strip()
+            text = (item.get("text") or "").strip().replace("\n", " ")[:250]
+            if text:
+                lines.append(f"- {title}: {text}")
+
+        formatted = "\n".join(lines).strip()
+        return formatted[:1200] if formatted else None
+
+    async def search_duckduckgo(self, query: str, max_results: int = 3) -> Optional[str]:
+        clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
+        if not clean_query:
+            return None
+
+        from ddgs import DDGS
+
+        def _run_ddg():
+            return list(DDGS().text(clean_query[:400], max_results=max_results))
+
+        results = await asyncio.wait_for(asyncio.to_thread(_run_ddg), timeout=8)
+        lines: List[str] = []
+        for item in (results or [])[:max_results]:
+            title = (item.get("title") or "Sumber").strip()
+            body = (item.get("body") or item.get("snippet") or "").strip().replace("\n", " ")[:250]
+            if body:
+                lines.append(f"- {title}: {body}")
+
+        formatted = "\n".join(lines).strip()
+        return formatted[:1200] if formatted else None
+
+    async def search_web(self, query: str) -> Optional[str]:
+        """Orkestrator 3-Tier Web Search Fallback: Tavily -> Exa -> DuckDuckGo."""
+        clean_query = re.sub(r"<@!?\d+>", "", query or "").strip()
+        if not clean_query:
+            return None
+
+        search_tiers = [
+            ("Tavily", "search:tavily", lambda: self.search_tavily(clean_query)),
+            ("Exa", "search:exa", lambda: self.search_exa(clean_query)),
+            ("DuckDuckGo", "search:duckduckgo", lambda: self.search_duckduckgo(clean_query)),
+        ]
+
+        for provider, cb_key, caller in search_tiers:
+            rem = self._is_circuit_open(cb_key)
+            if rem is not None:
+                self._log_info("AI_SEARCH_SKIP", f"{provider} sedang cooldown 429/432/503 ({rem} detik tersisa), melompati...")
+                continue
+
+            try:
+                self._log_info("AI_SEARCH_DISPATCH", f"Mencari via {provider}...")
+                result = await caller()
+                if result and result.strip():
+                    clean_res = result.strip()[:1200]
+                    self._log_info("AI_SEARCH_SUCCESS", f"provider={provider} chars={len(clean_res)}")
+                    return clean_res
+            except Exception as e:
+                err_upper = str(e).upper()
+                if "429" in err_upper or "432" in err_upper or "503" in err_upper or "UNAVAILABLE" in err_upper:
+                    self._circuit_breakers[cb_key] = time.time() + 60.0
+                self._log_error("AI_SEARCH_ERROR", f"provider={provider}", error_obj=e)
+
+        return None
 
     # --- ORKESTRATOR FALLBACK 3-TIER DINAMIS DENGAN TAVILY SEARCH ---
     @staticmethod
@@ -453,10 +536,10 @@ class AIService:
 
         if use_search:
             query = self._extract_search_query(openai_messages)
-            tavily_res = await self.search_tavily(query)
-            if tavily_res:
+            search_res = await self.search_web(query)
+            if search_res:
                 note = (
-                    f"[Hasil pencarian web terbaru:\n{tavily_res}\n"
+                    f"[Hasil pencarian web terbaru:\n{search_res}\n"
                     "Gunakan informasi di atas untuk menjawab dengan gaya santai Jiromi, jangan copy-paste kaku.]"
                 )
             else:

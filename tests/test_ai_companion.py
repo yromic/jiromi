@@ -241,21 +241,41 @@ class TestAIServiceAsync(unittest.IsolatedAsyncioTestCase):
 
         ai.call_groq = AsyncMock(side_effect=mock_groq)
 
-        # 1. TAVILY_API_KEY kosong
-        with patch.dict(os.environ, {"TAVILY_API_KEY": ""}):
-            orig_msgs = [{"role": "user", "content": "berita terbaru hari ini?"}]
-            res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
+        # 1. Semua tier search gagal -> fallback note muncul
+        ai.search_tavily = AsyncMock(side_effect=RuntimeError("Tavily 429"))
+        ai.search_exa = AsyncMock(side_effect=RuntimeError("Exa 503"))
+        ai.search_duckduckgo = AsyncMock(side_effect=RuntimeError("DDG Timeout"))
+
+        orig_msgs = [{"role": "user", "content": "berita terbaru hari ini?"}]
+        res, _, provider = await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
 
         self.assertEqual(provider, "Groq-Primary")
         self.assertIn("Maaf bro", res)
         self.assertIn("Pencarian internet sedang gagal", captured_msgs[-1]["content"])
         self.assertNotIn("Pencarian internet sedang gagal", orig_msgs[0]["content"])
+        self.assertIn("search:tavily", ai._circuit_breakers)
+        self.assertIn("search:exa", ai._circuit_breakers)
 
-        # 2. Tavily mengembalikan HTTP 429 -> masuk circuit breaker "tavily" dan tetap fallback note
-        captured_msgs.clear()
-        ai.search_tavily = AsyncMock(return_value=None)
-        await ai.ask_with_fallback(orig_msgs, [], "sys", use_search=True)
-        self.assertIn("Pencarian internet sedang gagal", captured_msgs[-1]["content"])
+        await ai.close()
+
+    async def test_search_web_3tier_fallback_chain(self):
+        ai = AIService()
+
+        # Tavily gagal -> Exa berhasil
+        ai.search_tavily = AsyncMock(side_effect=RuntimeError("Tavily 432 limit"))
+        ai.search_exa = AsyncMock(return_value="- Exa Result: Info terbaru dari Exa")
+        ai.search_duckduckgo = AsyncMock()
+
+        res_exa = await ai.search_web("update terbaru hari ini")
+        self.assertIn("Info terbaru dari Exa", res_exa)
+        ai.search_duckduckgo.assert_not_called()
+
+        # Exa juga gagal -> DuckDuckGo berhasil
+        ai.search_exa = AsyncMock(side_effect=RuntimeError("Exa 503"))
+        ai.search_duckduckgo = AsyncMock(return_value="- DDG Result: Info terbaru dari DuckDuckGo")
+
+        res_ddg = await ai.search_web("update terbaru hari ini")
+        self.assertIn("Info terbaru dari DuckDuckGo", res_ddg)
 
         await ai.close()
 

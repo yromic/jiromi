@@ -20,3 +20,6 @@ colorama>=0.4.6,<1.0
 # standard library. Jiromi does not use Discord voice playback/recording, so
 # PyNaCl and FFmpeg are intentionally not required.
 audioop-lts>=0.2.1; python_version >= "3.13"
+
+# DuckDuckGo web search fallback (Tier 3)
+ddgs>=7.0.0
