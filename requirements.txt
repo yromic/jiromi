@@ -23,3 +23,6 @@ audioop-lts>=0.2.1; python_version >= "3.13"
 
 # DuckDuckGo web search fallback (Tier 3)
 ddgs>=7.0.0
+
+# Dynamic image generation (rank, profile, event banners, weekly leaderboard)
+Pillow>=11.0.0

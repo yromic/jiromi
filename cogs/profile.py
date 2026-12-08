@@ -4,6 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from utils.math_utils import xp_for_next_level
+from services.image_service import render_profile_bento, render_rank_card
 from utils.badge_data import BADGE_ICONS, BADGE_META, TITLE_META
 from utils.interaction_responses import send_interaction_error
 from utils.views import ExecutorView
@@ -67,7 +68,36 @@ class Profile(commands.Cog):
                 title_name = active_title.replace("title_", "").replace("_", " ").title()
             title_str = f" — {title_name}"
 
-        # 4. Render Embed (Warna Slate/Abu kebiruan)
+        # 4. Coba render Rank Card (Hybrid + Auto-Fallback)
+        lvl = user_data['level']
+        xp = user_data['xp']
+        floor = xp_for_next_level(lvl - 1) if lvl > 0 else 0
+        ceiling = xp_for_next_level(lvl)
+        current_in_lvl = max(0, xp - floor)
+        needed_in_lvl = max(1, ceiling - floor)
+        ratio = current_in_lvl / needed_in_lvl
+        v_mins_total = user_data['total_voice_mins']
+        v_hours, v_rem_mins = divmod(v_mins_total, 60)
+        chat_count = user_data.get('total_chat_events', 0)
+
+        img_buf = await render_rank_card(
+            avatar_url=member.display_avatar.url,
+            display_name=member.display_name,
+            username=member.name,
+            rank=rank_pos,
+            level=lvl,
+            current_xp=current_in_lvl,
+            next_xp=needed_in_lvl,
+            ratio=ratio,
+            chat_count=chat_count,
+            voice_hours=v_hours,
+            voice_mins=v_rem_mins,
+        )
+        if img_buf is not None:
+            await interaction.followup.send(file=discord.File(img_buf, filename="rank_card.png"))
+            return
+
+        # Fallback: Render Embed (Warna Slate/Abu kebiruan)
         embed = discord.Embed(color=discord.Color.from_rgb(96, 125, 139)) 
         
         embed.set_author(name=f"Rank di {interaction.guild.name}", icon_url=member.display_avatar.url)
@@ -123,6 +153,7 @@ class Profile(commands.Cog):
     @app_commands.command(name="profile", description="Lihat perjalanan, aktivitas, dan pencapaian member.")
     @app_commands.describe(member="Pilih member untuk melihat perjalanan dan pencapaiannya.")
     async def profile(self, interaction: discord.Interaction, member: discord.Member = None):
+        await interaction.response.defer()
         member = member or interaction.user
 
         # 1. AMBIL DATA DULU (Database Call Harus Paling Atas)
@@ -201,6 +232,43 @@ class Profile(commands.Cog):
 
         # BLOK 2.5: Teman Terdekat (Voice Buddies)
         top_friends = await self.db.get_top_voice_friends(interaction.guild.id, member.id, limit=3)
+
+        # Coba render Profile Bento Card (Hybrid + Auto-Fallback)
+        rank_pos, total_members, _, _ = await self._get_rank_context(interaction.guild.id, member.id)
+        days_joined = (discord.utils.utcnow() - member.joined_at).days if member.joined_at else 0
+        v_hours, v_rem_mins = divmod(v_mins, 60)
+        buddy_entries = []
+        for f in (top_friends or []):
+            f_member = interaction.guild.get_member(f['friend_id'])
+            f_mins = f['together_voice_mins']
+            f_dur = f"{f_mins // 60}j {f_mins % 60}m" if f_mins >= 60 else f"{f_mins}m"
+            buddy_entries.append({
+                "name": f_member.display_name if f_member else f"User-{f['friend_id']}",
+                "avatar_url": f_member.display_avatar.url if f_member else None,
+                "duration": f_dur,
+            })
+
+        img_buf = await render_profile_bento(
+            avatar_url=member.display_avatar.url,
+            display_name=member.display_name,
+            title_text=title_text,
+            days_joined=days_joined,
+            rank=rank_pos or 0,
+            total_members=total_members or 0,
+            level=lvl,
+            current_xp=current,
+            next_xp=needed if needed > 0 else 1,
+            ratio=ratio,
+            voice_hours=v_hours,
+            voice_mins=v_rem_mins,
+            chat_count=chat_count,
+            voice_buddies=buddy_entries,
+            badges=badges or [],
+        )
+        if img_buf is not None:
+            await interaction.followup.send(file=discord.File(img_buf, filename="profile_bento.png"))
+            return
+
         if top_friends:
             medals = ["🥇", "🥈", "🥉"]
             lines = []
@@ -251,7 +319,7 @@ class Profile(commands.Cog):
 
         embed.set_footer(text="Gunakan /rank untuk melihat posisi member di server.")
 
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
 
     @title_group.command(name="list", description="Lihat koleksi title yang sudah dibuka.")
     async def title_list(self, interaction: discord.Interaction):

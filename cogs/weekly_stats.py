@@ -8,6 +8,7 @@ from discord.ext import commands, tasks
 
 from utils.interaction_responses import send_interaction_error, send_interaction_message
 from utils.views import ExecutorView
+from services.image_service import render_weekly_leaderboard
 
 
 class WeeklyConfigConfirmView(ExecutorView):
@@ -80,6 +81,38 @@ class WeeklyStats(commands.Cog):
         if not rows:
             await send_interaction_message(interaction, content="Belum ada aktivitas minggu ini. Coba lagi setelah member aktif di voice atau chat.")
             return
+        lb_entries = []
+        for row in rows[:5]:
+            m = guild.get_member(row["user_id"])
+            lb_entries.append({
+                "name": m.display_name if m else f"User-{row['user_id']}",
+                "avatar_url": m.display_avatar.url if m else None,
+                "voice_mins": row["weekly_voice_mins"],
+                "chat_xp": row["weekly_chat_xp"],
+                "xp": row["weekly_xp"],
+            })
+        img_buf = await render_weekly_leaderboard(
+            total_voice_mins=totals["voice"],
+            total_chat_xp=totals["chat"],
+            global_rank=rank,
+            entries=lb_entries,
+        )
+        if img_buf is not None:
+            caption_lines = [f"**Leaderboard Mingguan · {week}**"]
+            if len(rows) > 5:
+                caption_lines.append("**Peringkat #6–#10:**")
+                for pos, row in enumerate(rows[5:], 6):
+                    m = guild.get_member(row["user_id"])
+                    nm = m.display_name if m else f"User-{row['user_id']}"
+                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
+            self.bot.logger.info("BENCHMARK", f"Weekly Leaderboard selesai dalam {time.time() - started_at:.4f} detik")
+            try:
+                await interaction.followup.send(content="\n".join(caption_lines), file=discord.File(img_buf, filename="weekly_leaderboard.png"))
+                return
+            except (discord.NotFound, discord.HTTPException) as error:
+                self.bot.logger.error("WEEKLY_CMD_FAIL", "Gagal mengirim gambar leaderboard mingguan", error_obj=error)
+                return
+
         medals = ["🥇", "🥈", "🥉"]
         lines = [f"Voice: `{totals['voice']:,} menit` | Chat: `{totals['chat']:,} XP` | Total: `{totals['xp']:,} XP`", "", "**10 kontributor teratas**"]
         for position, row in enumerate(rows, 1):
@@ -227,6 +260,39 @@ class WeeklyStats(commands.Cog):
             if cache[row["user_id"]] >= 4 and await self.db.unlock_badge(row["user_id"], guild_id, "badge_common_path"):
                 await self.db.unlock_title(row["user_id"], guild_id, "title_fellow_path")
         rank, total = await self.db.get_guild_weekly_rank(guild_id, previous_week)
+        recap_entries = []
+        for row in rows[:5]:
+            m = guild.get_member(row["user_id"])
+            recap_entries.append({
+                "name": m.display_name if m else f"User-{row['user_id']}",
+                "avatar_url": m.display_avatar.url if m else None,
+                "voice_mins": row["weekly_voice_mins"],
+                "chat_xp": 0,
+                "xp": row["weekly_xp"],
+            })
+        img_buf = await render_weekly_leaderboard(
+            total_voice_mins=sum(r["weekly_voice_mins"] for r in rows),
+            total_chat_xp=0,
+            global_rank=rank,
+            entries=recap_entries,
+        )
+        if img_buf is not None:
+            caption_lines = [f"**Rekap Mingguan · {previous_week}**"]
+            if len(rows) > 5:
+                caption_lines.append("**Peringkat #6–#10:**")
+                for pos, row in enumerate(rows[5:], 6):
+                    m = guild.get_member(row["user_id"])
+                    nm = m.display_name if m else f"User-{row['user_id']}"
+                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
+            try:
+                await channel.send(content="\n".join(caption_lines), file=discord.File(img_buf, filename="weekly_recap.png"))
+                await self.db.finish_weekly_recap(guild_id, current_week, "posted")
+                return
+            except Exception as error:
+                self.bot.logger.error("WEEKLY_SEND_FAIL", f"Gagal mengirim rekap ke {channel.id}", error_obj=error)
+                await self.db.finish_weekly_recap(guild_id, current_week, "failed", str(error))
+                return
+
         if rank > 0: lines += ["", f"Peringkat server: #{rank} dari {total} server aktif."]
         embed = discord.Embed(title=f"Rekap mingguan · {previous_week}", description="Aktivitas terbaik minggu lalu:\n\n" + "\n".join(lines), color=discord.Color.fuchsia())
         embed.set_footer(text="Aktivitas untuk minggu baru sudah mulai dihitung.")

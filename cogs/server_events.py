@@ -8,6 +8,7 @@ from discord.ext import commands
 
 from utils.interaction_responses import send_interaction_error, send_interaction_message
 from utils.views import ExecutorView
+from services.image_service import render_event_banner
 
 
 EVENT_TYPES = [
@@ -225,8 +226,21 @@ class ServerEvents(commands.Cog):
             if logger:
                 logger.error("EVENT_PAYLOAD_INVALID", "Konfigurasi event melebihi batas Discord", error_obj=exc, event_type=event_type)
             return False, str(exc)
+        file_attachment = None
+        if event_type in ("welcome", "leave", "boost") and not config.get("image_url"):
+            avatar_url = member.display_avatar.url if getattr(member, "display_avatar", None) else None
+            display_name = getattr(member, "display_name", str(member))
+            member_count = guild.member_count or 0
+            img_buf = await render_event_banner(
+                variant=event_type,
+                avatar_url=avatar_url,
+                display_name=display_name,
+                member_count=member_count,
+            )
+            if img_buf is not None:
+                file_attachment = discord.File(img_buf, filename=f"{event_type}_banner.png")
         try:
-            await channel.send(content=content or None, embed=embed)
+            await channel.send(content=content or None, embed=embed, file=file_attachment)
             return True, None
         except discord.Forbidden:
             return False, "Bot tidak diizinkan mengirim pesan pada channel tujuan."
