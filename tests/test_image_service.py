@@ -2,10 +2,12 @@ import unittest
 from PIL import Image
 
 from services.image_service import (
+    _resolve_badge_icon_path,
     render_event_banner,
     render_profile_bento,
     render_rank_card,
     render_weekly_leaderboard,
+    render_weekly_recap,
 )
 
 
@@ -83,6 +85,38 @@ class TestImageService(unittest.IsolatedAsyncioTestCase):
         with Image.open(buf) as im:
             self.assertEqual(im.format, "PNG")
             self.assertEqual(im.size, (900, 640))
+
+    async def test_render_weekly_recap(self):
+        entries = [
+            {"name": f"User {i}", "voice_mins": 120 - i * 15, "chat_xp": 0, "xp": 1000 - i * 100}
+            for i in range(1, 6)
+        ]
+        buf = await render_weekly_recap(
+            week_period="2026-W49",
+            server_rank=2,
+            total_active_servers=10,
+            entries=entries,
+        )
+        self.assertIsNotNone(buf)
+        with Image.open(buf) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.size, (900, 640))
+
+    def test_badge_icon_mapping(self):
+        badge_ids = [
+            "badge_echo_mark",
+            "badge_sound_sigil",
+            "badge_unbroken_seal",
+            "badge_voice_order",
+            "badge_resonant_path",
+            "badge_quiet_anchor",
+            "badge_steady_flame",
+            "badge_common_path",
+            "badge_still_here",
+        ]
+        for bid in badge_ids:
+            path = _resolve_badge_icon_path(bid)
+            self.assertTrue(path.endswith(f"{bid}.png"), f"Expected {bid}.png, got {path}")
 
 
 if __name__ == "__main__":

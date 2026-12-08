@@ -8,7 +8,7 @@ from discord.ext import commands, tasks
 
 from utils.interaction_responses import send_interaction_error, send_interaction_message
 from utils.views import ExecutorView
-from services.image_service import render_weekly_leaderboard
+from services.image_service import render_weekly_leaderboard, render_weekly_recap
 
 
 class WeeklyConfigConfirmView(ExecutorView):
@@ -270,10 +270,10 @@ class WeeklyStats(commands.Cog):
                 "chat_xp": 0,
                 "xp": row["weekly_xp"],
             })
-        img_buf = await render_weekly_leaderboard(
-            total_voice_mins=sum(r["weekly_voice_mins"] for r in rows),
-            total_chat_xp=0,
-            global_rank=rank,
+        img_buf = await render_weekly_recap(
+            week_period=previous_week,
+            server_rank=rank,
+            total_active_servers=total,
             entries=recap_entries,
         )
         if img_buf is not None:

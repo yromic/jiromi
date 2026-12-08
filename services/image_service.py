@@ -14,6 +14,7 @@ ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 TEMPLATES_DIR = os.path.join(ASSETS_DIR, "templates")
 FONTS_DIR = os.path.join(ASSETS_DIR, "fonts")
 ICONS_DIR = os.path.join(ASSETS_DIR, "icons")
+BADGES_DIR = os.path.join(ICONS_DIR, "badges")
 
 FONT_FILES = {
     "regular": "PlusJakartaSans-Regular.ttf",
@@ -120,6 +121,14 @@ async def fetch_avatar_bytes(url: str | None) -> bytes | None:
     except Exception:
         return None
     return None
+
+
+def _resolve_badge_icon_path(badge_id: str) -> str:
+    """Resolve badge icon path, preferring official Discord badge PNGs in assets/icons/badges/."""
+    specific_path = os.path.join(BADGES_DIR, f"{badge_id}.png")
+    if os.path.exists(specific_path):
+        return specific_path
+    return os.path.join(ICONS_DIR, _resolve_badge_icon(badge_id))
 
 
 def _resolve_badge_icon(badge_id: str) -> str:
@@ -305,8 +314,7 @@ def _render_profile_bento_sync(
 
     badge_xs = [484, 560, 636, 712, 788]
     for idx, badge_id in enumerate(badges[:5]):
-        icon_name = _resolve_badge_icon(badge_id)
-        icon_path = os.path.join(ICONS_DIR, icon_name)
+        icon_path = _resolve_badge_icon_path(badge_id)
         if os.path.exists(icon_path):
             with Image.open(icon_path) as ic:
                 badge_img = ic.convert("RGBA").resize((48, 48), Image.Resampling.LANCZOS)
@@ -436,30 +444,14 @@ async def render_event_banner(
         return None
 
 
-def _render_weekly_leaderboard_sync(
-    total_voice_mins: int,
-    total_chat_xp: int,
-    global_rank: int,
-    entries: list[dict],
-) -> io.BytesIO:
-    template_path = os.path.join(TEMPLATES_DIR, "weekly_leaderboard.png")
-    with Image.open(template_path) as base:
-        canvas = base.convert("RGBA")
-
-    draw = ImageDraw.Draw(canvas)
-    f_hdr = get_font("bold", 16)
+def _draw_weekly_podium_and_rows(canvas: Image.Image, draw: ImageDraw.ImageDraw, entries: list[dict]) -> None:
+    """Shared helper to draw podium #1-#3 and rows #4-#5 for weekly leaderboard and recap."""
     f_p1_name = get_font("bold", 18)
     f_p23_name = get_font("bold", 16)
     f_p_stat = get_font("medium", 14)
     f_row_name = get_font("bold", 16)
     f_row_stat = get_font("regular", 13)
     f_row_xp = get_font("bold", 18)
-
-    vh, vm = divmod(total_voice_mins, 60)
-    draw.text((50, 89), truncate_text(draw, f"{vh}j {vm}m Voice", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
-    draw.text((332, 89), truncate_text(draw, f"{total_chat_xp:,} Chat XP", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
-    rank_label = f"#{global_rank}" if global_rank > 0 else "-"
-    draw.text((614, 89), truncate_text(draw, rank_label, f_hdr, 236), font=f_hdr, fill="#FFFFFF")
 
     def _draw_podium(entry: dict, av_pos: tuple[int, int], av_size: int, cx: int, name_y: int, stat_y: int, name_font, max_w: int, medal_file: str, medal_pos: tuple[int, int]):
         av = _make_circular_avatar(entry.get("avatar_bytes"), av_size)
@@ -506,6 +498,28 @@ def _render_weekly_leaderboard_sync(
         xp_w = draw.textlength(xp_str, font=f_row_xp)
         draw.text((844 - xp_w, xp_y), xp_str, font=f_row_xp, fill="#CBD5E1")
 
+
+def _render_weekly_leaderboard_sync(
+    total_voice_mins: int,
+    total_chat_xp: int,
+    global_rank: int,
+    entries: list[dict],
+) -> io.BytesIO:
+    template_path = os.path.join(TEMPLATES_DIR, "weekly_leaderboard.png")
+    with Image.open(template_path) as base:
+        canvas = base.convert("RGBA")
+
+    draw = ImageDraw.Draw(canvas)
+    f_hdr = get_font("bold", 16)
+
+    vh, vm = divmod(total_voice_mins, 60)
+    draw.text((50, 89), truncate_text(draw, f"{vh}j {vm}m Voice", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
+    draw.text((332, 89), truncate_text(draw, f"{total_chat_xp:,} Chat XP", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
+    rank_label = f"#{global_rank}" if global_rank > 0 else "-"
+    draw.text((614, 89), truncate_text(draw, rank_label, f_hdr, 236), font=f_hdr, fill="#FFFFFF")
+
+    _draw_weekly_podium_and_rows(canvas, draw, entries)
+
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     buf.seek(0)
@@ -535,4 +549,61 @@ async def render_weekly_leaderboard(
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_weekly_leaderboard failed: %s", exc, exc_info=True)
+        return None
+
+
+def _render_weekly_recap_sync(
+    week_period: str,
+    server_rank: int,
+    total_active_servers: int,
+    entries: list[dict],
+) -> io.BytesIO:
+    template_path = os.path.join(TEMPLATES_DIR, "weekly_recap.png")
+    with Image.open(template_path) as base:
+        canvas = base.convert("RGBA")
+
+    draw = ImageDraw.Draw(canvas)
+    f_hdr = get_font("bold", 14)
+
+    period_text = truncate_text(draw, str(week_period), f_hdr, 100)
+    period_w = draw.textlength(period_text, font=f_hdr)
+    draw.text((306 - period_w / 2, 32), period_text, font=f_hdr, fill="#FFFFFF")
+
+    rank_str = f"#{server_rank}" if server_rank > 0 else "-"
+    summary_raw = f"Peringkat Server: {rank_str} dari {total_active_servers} server aktif"
+    summary_text = truncate_text(draw, summary_raw, f_hdr, 320)
+    summary_w = draw.textlength(summary_text, font=f_hdr)
+    draw.text((694 - summary_w / 2, 34), summary_text, font=f_hdr, fill="#F5D0FE")
+
+    _draw_weekly_podium_and_rows(canvas, draw, entries)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+async def render_weekly_recap(
+    week_period: str,
+    server_rank: int,
+    total_active_servers: int,
+    entries: list[dict],
+) -> io.BytesIO | None:
+    try:
+        resolved = []
+        for entry in entries[:5]:
+            e_copy = dict(entry)
+            if e_copy.get("avatar_bytes") is None and e_copy.get("avatar_url"):
+                e_copy["avatar_bytes"] = await fetch_avatar_bytes(e_copy.get("avatar_url"))
+            resolved.append(e_copy)
+
+        return await asyncio.to_thread(
+            _render_weekly_recap_sync,
+            week_period,
+            server_rank,
+            total_active_servers,
+            resolved,
+        )
+    except Exception as exc:
+        logger.error("[IMAGE_ERROR] render_weekly_recap failed: %s", exc, exc_info=True)
         return None
