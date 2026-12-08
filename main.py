@@ -10,6 +10,7 @@ import signal
 import threading
 from typing import Any, Dict
 from services.dashboard_api import DashboardHTTPServer
+from utils.dashboard_ui import DashboardLinkView, build_guild_join_embed, find_welcome_channel
 
 load_dotenv()  
 
@@ -66,6 +67,15 @@ class PresenceBot(commands.Bot):
 
     async def on_ready(self):
         self.health_ready.set()
+        try:
+            await self.change_presence(
+                activity=discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name="jiromi.vercel.app | /dashboard",
+                )
+            )
+        except Exception as e:
+            self.logger.error("PRESENCE_FAIL", "Gagal mengatur presence bot", e)
         self.logger.info("BOT_READY", f"Logged in as: {self.user.name} ({self.user.id})")
         self.logger.info("BOT_READY", f"Connected to {len(self.guilds)} guilds.")
 
@@ -79,6 +89,16 @@ class PresenceBot(commands.Bot):
             members=guild.member_count,
             owner_id=guild.owner_id
         )
+        channel = find_welcome_channel(guild)
+        if channel is None:
+            return
+        try:
+            await channel.send(
+                embed=build_guild_join_embed(guild),
+                view=DashboardLinkView(guild.id, label="Atur Jiromi di Web Dashboard"),
+            )
+        except discord.HTTPException as e:
+            self.logger.error("GUILD_JOIN_WELCOME_FAIL", "Gagal mengirim pesan sambutan guild baru", e, guild_id=guild.id)
 
     async def on_guild_remove(self, guild):
         self.logger.audit("GUILD_LEAVE", f"Left: {guild.name} ({guild.id})")

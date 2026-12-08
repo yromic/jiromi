@@ -2,6 +2,8 @@
 import discord
 from discord import app_commands, ui
 from discord.ext import commands
+
+from utils.dashboard_ui import make_dashboard_button
 from dataclasses import dataclass
 from utils.interaction_responses import send_interaction_error
 from utils.views import ExecutorView
@@ -72,6 +74,8 @@ class SetupWizardView(ExecutorView):
             cancel_btn = ui.Button(label="Batal", style=discord.ButtonStyle.red, custom_id="cancel")
             cancel_btn.callback = self.cb_cancel
             self.add_item(cancel_btn)
+
+            self.add_item(make_dashboard_button(self.draft.guild_id, label="Atur via Web Dashboard"))
 
         # --- STEP 1: PRESET MODE ---
         elif self.step == 1:

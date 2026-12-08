@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from utils.dashboard_ui import DashboardLinkView
 from utils.interaction_responses import send_interaction_error, send_interaction_message
 from utils.views import ExecutorView
 from services.image_service import render_weekly_leaderboard, render_weekly_recap
@@ -220,7 +221,11 @@ class WeeklyStats(commands.Cog):
         embed.add_field(name="Percobaan terbaru", value=latest_attempt, inline=False)
         embed.add_field(name="Aktivitas minggu ini", value=preview, inline=False)
         embed.add_field(name="Jika perlu bantuan", value=recovery, inline=False)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+            ephemeral=True,
+        )
 
     @weekly_group.command(name="preview", description="Pratinjau kartu rekap mingguan secara privat.")
     @app_commands.checks.has_permissions(administrator=True)
@@ -280,7 +285,11 @@ class WeeklyStats(commands.Cog):
         if rank > 0:
             lines += ["", f"Peringkat server: #{rank} dari {total} server aktif."]
         embed = discord.Embed(title=f"Pratinjau Rekap Mingguan · {week}", description="Aktivitas terbaik minggu ini:\n\n" + "\n".join(lines), color=discord.Color.fuchsia())
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+            ephemeral=True,
+        )
 
     @tasks.loop(minutes=30)
     async def weekly_recap_loop(self):

@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.dashboard_ui import DashboardLinkView
 from utils.interaction_responses import send_interaction_error, send_interaction_message
 from utils.views import ExecutorView
 from services.image_service import render_event_banner
@@ -446,7 +447,11 @@ class ServerEvents(commands.Cog):
             embed.add_field(name="Perlu diperbaiki", value=issue, inline=False)
         else:
             embed.add_field(name="Kesiapan pengiriman", value="Channel dan izin bot siap. Gunakan /event preview atau /event test.", inline=False)
-        await send_interaction_message(interaction, embed=embed)
+        await send_interaction_message(
+            interaction,
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+        )
         raw_details = [
             ("Pesan teks", self.DEFAULT_MESSAGES[event_type.value] if config["message_text"] is None else config["message_text"] or "Kosong (dikosongkan)"),
         ]

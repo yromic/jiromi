@@ -2,6 +2,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.dashboard_ui import DashboardLinkView
+
 
 class HelpSystem(commands.Cog):
     def __init__(self, bot, db=None):
@@ -43,7 +45,30 @@ class HelpSystem(commands.Cog):
     ])
     async def help_command(self, interaction: discord.Interaction, topik: app_commands.Choice[str] = None):
         selected_topic = topik.value if topik else "main"
-        await interaction.response.send_message(embed=self._get_embed(selected_topic), ephemeral=True)
+        await interaction.response.send_message(
+            embed=self._get_embed(selected_topic),
+            view=DashboardLinkView(interaction.guild_id),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="dashboard", description="Buka Web Dashboard Jiromi untuk mengatur server.")
+    async def dashboard_command(self, interaction: discord.Interaction):
+        embed = discord.Embed(
+            title="Jiromi Web Dashboard",
+            description=(
+                "Admin dapat mengatur fitur server lebih cepat dan visual lewat web:\n\n"
+                "• **Welcome, Leave & Boost Banner** — Pesan & banner dinamis otomatis.\n"
+                "• **Leveling & Role Rewards** — Nilai XP, filter channel/role, dan hadiah role per level.\n"
+                "• **Weekly Recap** — Channel dan status rekap mingguan otomatis."
+            ),
+            color=discord.Color.from_rgb(99, 102, 241),
+        )
+        embed.set_footer(text="Klik tombol di bawah untuk membuka halaman dashboard server ini.")
+        await interaction.response.send_message(
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+            ephemeral=True,
+        )
 
 
 async def setup(bot):

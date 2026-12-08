@@ -2,6 +2,8 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from utils.dashboard_ui import DashboardLinkView
 from utils.views import ExecutorView 
 from utils.interaction_responses import send_interaction_error
 
@@ -212,7 +214,10 @@ class AdminConfig(commands.GroupCog, name="xp"):
             color=discord.Color.blue()
         )
         
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+        )
 
     @app_commands.command(name="setup" , description="Pengaturan cepat untuk admin yang sudah tahu channel dan nilai XP.")
     @app_commands.describe(
@@ -352,7 +357,10 @@ class AdminConfig(commands.GroupCog, name="xp"):
         else:
             embed.set_footer(text="Sistem siap digunakan. Gunakan /xp reward add untuk menambahkan hadiah level.")
 
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(
+            embed=embed,
+            view=DashboardLinkView(interaction.guild_id),
+        )
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         if isinstance(error, app_commands.MissingPermissions):
