@@ -51,7 +51,12 @@ class EventTestView(ExecutorView):
             child.disabled = True
         await interaction.response.edit_message(content="Simulasi sedang dikirim...", view=self)
         try:
-            await self.channel.send(content=self.content or None, embed=self.embed, file=self.file_attachment)
+            send_kwargs = {"content": self.content or None}
+            if self.embed is not None:
+                send_kwargs["embed"] = self.embed
+            if self.file_attachment is not None:
+                send_kwargs["file"] = self.file_attachment
+            await self.channel.send(**send_kwargs)
         except discord.Forbidden:
             await interaction.edit_original_response(
                 content="Bot tidak dapat mengirim simulasi. Periksa izin Kirim Pesan dan Embed Links pada channel tujuan.", view=None
@@ -249,7 +254,12 @@ class ServerEvents(commands.Cog):
                 logger.error("EVENT_PAYLOAD_INVALID", "Konfigurasi event melebihi batas Discord", error_obj=exc, event_type=event_type)
             return False, str(exc)
         try:
-            await channel.send(content=content or None, embed=embed, file=file_attachment)
+            send_kwargs = {"content": content or None}
+            if embed is not None:
+                send_kwargs["embed"] = embed
+            if file_attachment is not None:
+                send_kwargs["file"] = file_attachment
+            await channel.send(**send_kwargs)
             return True, None
         except discord.Forbidden:
             return False, "Bot tidak diizinkan mengirim pesan pada channel tujuan."
@@ -372,7 +382,12 @@ class ServerEvents(commands.Cog):
         except ValueError as exc:
             await interaction.followup.send(f"Konfigurasi event perlu diperbaiki: {exc}", ephemeral=True)
             return
-        await interaction.followup.send(content=content or None, embed=embed, file=file_attachment, ephemeral=True)
+        send_kwargs = {"content": content or None, "ephemeral": True}
+        if embed is not None:
+            send_kwargs["embed"] = embed
+        if file_attachment is not None:
+            send_kwargs["file"] = file_attachment
+        await interaction.followup.send(**send_kwargs)
 
     @event_group.command(name="test", description="Kirim simulasi ke channel tujuan setelah konfirmasi.")
     @app_commands.choices(event_type=EVENT_TYPES)
