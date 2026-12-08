@@ -51,6 +51,33 @@ class WeeklyStats(commands.Cog):
         self.weekly_recap_loop.cancel()
 
     @staticmethod
+    def _format_voice_duration(minutes: int) -> str:
+        """Format duration consistently with image cards (Xj Ym or Xm)."""
+        mins = max(0, int(minutes or 0))
+        if mins >= 60:
+            return f"{mins // 60}j {mins % 60}m"
+        return f"{mins}m"
+
+    @classmethod
+    def _build_runner_up_embed(cls, guild, rows, week_key: str) -> discord.Embed | None:
+        """Build compact embed for ranks #6-#10 to appear below the PNG image."""
+        if not rows or len(rows) <= 5:
+            return None
+        lines = []
+        for pos, row in enumerate(rows[5:], 6):
+            member = guild.get_member(row["user_id"])
+            name = member.display_name if member else f"User-{row['user_id']}"
+            dur = cls._format_voice_duration(row["weekly_voice_mins"])
+            lines.append(f"**#{pos}** **{name}** — {dur} voice • {row['weekly_xp']:,} XP")
+        embed = discord.Embed(
+            title="Peringkat #6–#10",
+            description="\n".join(lines),
+            color=discord.Color(0x6366F1),
+        )
+        embed.set_footer(text=f"Periode: {week_key}")
+        return embed
+
+    @staticmethod
     def _next_recap_time(now=None):
         now = now or datetime.now(timezone.utc)
         days = (7 - now.weekday()) % 7
@@ -99,16 +126,13 @@ class WeeklyStats(commands.Cog):
             entries=lb_entries,
         )
         if img_buf is not None:
-            caption_lines = [f"**Leaderboard Mingguan · {week}**"]
-            if len(rows) > 5:
-                caption_lines.append("**Peringkat #6–#10:**")
-                for pos, row in enumerate(rows[5:], 6):
-                    m = guild.get_member(row["user_id"])
-                    nm = m.display_name if m else f"User-{row['user_id']}"
-                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
+            runner_up_embed = self._build_runner_up_embed(guild, rows, week)
             self.bot.logger.info("BENCHMARK", f"Weekly Leaderboard selesai dalam {time.time() - started_at:.4f} detik")
             try:
-                await interaction.followup.send(content="\n".join(caption_lines), file=discord.File(img_buf, filename="weekly_leaderboard.png"))
+                send_kwargs = {"content": None, "file": discord.File(img_buf, filename="weekly_leaderboard.png")}
+                if runner_up_embed is not None:
+                    send_kwargs["embed"] = runner_up_embed
+                await interaction.followup.send(**send_kwargs)
                 return
             except (discord.NotFound, discord.HTTPException) as error:
                 self.bot.logger.error("WEEKLY_CMD_FAIL", "Gagal mengirim gambar leaderboard mingguan", error_obj=error)
@@ -261,18 +285,15 @@ class WeeklyStats(commands.Cog):
             entries=recap_entries,
         )
         if img_buf is not None:
-            caption_lines = [f"**Pratinjau Rekap Mingguan · {week}**"]
-            if len(rows) > 5:
-                caption_lines.append("**Peringkat #6–#10:**")
-                for pos, row in enumerate(rows[5:], 6):
-                    m = guild.get_member(row["user_id"])
-                    nm = m.display_name if m else f"User-{row['user_id']}"
-                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
-            await interaction.followup.send(
-                content="\n".join(caption_lines),
-                file=discord.File(img_buf, filename="weekly_recap_preview.png"),
-                ephemeral=True,
-            )
+            runner_up_embed = self._build_runner_up_embed(guild, rows, week)
+            send_kwargs = {
+                "content": None,
+                "file": discord.File(img_buf, filename="weekly_recap_preview.png"),
+                "ephemeral": True,
+            }
+            if runner_up_embed is not None:
+                send_kwargs["embed"] = runner_up_embed
+            await interaction.followup.send(**send_kwargs)
             return
 
         medals = ["🥇", "🥈", "🥉"]
@@ -346,15 +367,12 @@ class WeeklyStats(commands.Cog):
             entries=recap_entries,
         )
         if img_buf is not None:
-            caption_lines = [f"**Rekap Mingguan · {previous_week}**"]
-            if len(rows) > 5:
-                caption_lines.append("**Peringkat #6–#10:**")
-                for pos, row in enumerate(rows[5:], 6):
-                    m = guild.get_member(row["user_id"])
-                    nm = m.display_name if m else f"User-{row['user_id']}"
-                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
+            runner_up_embed = self._build_runner_up_embed(guild, rows, previous_week)
             try:
-                await channel.send(content="\n".join(caption_lines), file=discord.File(img_buf, filename="weekly_recap.png"))
+                send_kwargs = {"content": None, "file": discord.File(img_buf, filename="weekly_recap.png")}
+                if runner_up_embed is not None:
+                    send_kwargs["embed"] = runner_up_embed
+                await channel.send(**send_kwargs)
                 await self.db.finish_weekly_recap(guild_id, current_week, "posted")
                 return
             except Exception as error:
