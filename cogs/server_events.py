@@ -217,7 +217,7 @@ class ServerEvents(commands.Cog):
         """Single source of truth for building event content, embed, and dynamic banner file."""
         content, embed = self._build_event_payload(event_type, config, member, guild)
         file_attachment = None
-        if event_type in ("welcome", "leave", "boost") and not config.get("image_url"):
+        if event_type in ("welcome", "leave", "boost") and not config["image_url"]:
             avatar_url = member.display_avatar.url if getattr(member, "display_avatar", None) else None
             display_name = getattr(member, "display_name", str(member))
             member_count = guild.member_count or 0
