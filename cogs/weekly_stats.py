@@ -222,6 +222,66 @@ class WeeklyStats(commands.Cog):
         embed.add_field(name="Jika perlu bantuan", value=recovery, inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
+    @weekly_group.command(name="preview", description="Pratinjau kartu rekap mingguan secara privat.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def weekly_preview(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send("Perintah ini hanya dapat digunakan di dalam server.", ephemeral=True)
+            return
+        week = self.db.get_current_week_key()
+        rows = await self.db.fetch_all(
+            """SELECT user_id, weekly_voice_mins, weekly_xp FROM weekly_stats WHERE guild_id = ? AND week_key = ? ORDER BY weekly_voice_mins DESC LIMIT 10""",
+            (guild.id, week),
+        )
+        if not rows:
+            await interaction.followup.send("Belum ada data aktivitas minggu ini untuk dipratinjau.", ephemeral=True)
+            return
+        rank, total = await self.db.get_guild_weekly_rank(guild.id, week)
+        recap_entries = []
+        for row in rows[:5]:
+            m = guild.get_member(row["user_id"])
+            recap_entries.append({
+                "name": m.display_name if m else f"User-{row['user_id']}",
+                "avatar_url": m.display_avatar.url if m else None,
+                "voice_mins": row["weekly_voice_mins"],
+                "chat_xp": 0,
+                "xp": row["weekly_xp"],
+            })
+        img_buf = await render_weekly_recap(
+            week_period=week,
+            server_rank=rank,
+            total_active_servers=total,
+            entries=recap_entries,
+        )
+        if img_buf is not None:
+            caption_lines = [f"**Pratinjau Rekap Mingguan · {week}**"]
+            if len(rows) > 5:
+                caption_lines.append("**Peringkat #6–#10:**")
+                for pos, row in enumerate(rows[5:], 6):
+                    m = guild.get_member(row["user_id"])
+                    nm = m.display_name if m else f"User-{row['user_id']}"
+                    caption_lines.append(f"#{pos} **{nm}** — {row['weekly_voice_mins']}m voice, {row['weekly_xp']:,} XP")
+            await interaction.followup.send(
+                content="\n".join(caption_lines),
+                file=discord.File(img_buf, filename="weekly_recap_preview.png"),
+                ephemeral=True,
+            )
+            return
+
+        medals = ["🥇", "🥈", "🥉"]
+        lines = []
+        for position, row in enumerate(rows, 1):
+            member = guild.get_member(row["user_id"])
+            name = member.display_name if member else f"User-{row['user_id']}"
+            prefix = medals[position - 1] if position <= 3 else f"#{position}"
+            lines.append(f"{prefix} **{name}** — {row['weekly_voice_mins']} menit voice, {row['weekly_xp']} XP")
+        if rank > 0:
+            lines += ["", f"Peringkat server: #{rank} dari {total} server aktif."]
+        embed = discord.Embed(title=f"Pratinjau Rekap Mingguan · {week}", description="Aktivitas terbaik minggu ini:\n\n" + "\n".join(lines), color=discord.Color.fuchsia())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
     @tasks.loop(minutes=30)
     async def weekly_recap_loop(self):
         if not self.bot.is_ready(): return

@@ -33,11 +33,12 @@ MAX_IMAGE_URL_LENGTH = 2000
 
 
 class EventTestView(ExecutorView):
-    def __init__(self, author_id, channel, content, embed):
+    def __init__(self, author_id, channel, content, embed, file_attachment=None):
         super().__init__(author_id)
         self.channel = channel
         self.content = content
         self.embed = embed
+        self.file_attachment = file_attachment
         self._finished = False
 
     @discord.ui.button(label="Kirim simulasi", style=discord.ButtonStyle.primary)
@@ -50,7 +51,7 @@ class EventTestView(ExecutorView):
             child.disabled = True
         await interaction.response.edit_message(content="Simulasi sedang dikirim...", view=self)
         try:
-            await self.channel.send(content=self.content or None, embed=self.embed)
+            await self.channel.send(content=self.content or None, embed=self.embed, file=self.file_attachment)
         except discord.Forbidden:
             await interaction.edit_original_response(
                 content="Bot tidak dapat mengirim simulasi. Periksa izin Kirim Pesan dan Embed Links pada channel tujuan.", view=None
@@ -212,20 +213,9 @@ class ServerEvents(commands.Cog):
             return None, "Bot tidak memiliki izin Embed Links pada channel tujuan."
         return channel, None
 
-    async def _send_event(self, event_type, member, guild):
-        config = await self.db.get_event_config(guild.id, event_type)
-        if not config or not config["is_enabled"]:
-            return False, "Event tidak aktif atau belum dikonfigurasi."
-        channel, issue = self._get_channel_issue(guild, config)
-        if issue:
-            return False, issue
-        try:
-            content, embed = self._build_event_payload(event_type, config, member, guild)
-        except ValueError as exc:
-            logger = getattr(self.bot, "logger", None)
-            if logger:
-                logger.error("EVENT_PAYLOAD_INVALID", "Konfigurasi event melebihi batas Discord", error_obj=exc, event_type=event_type)
-            return False, str(exc)
+    async def _prepare_event_delivery(self, guild, member, event_type, config):
+        """Single source of truth for building event content, embed, and dynamic banner file."""
+        content, embed = self._build_event_payload(event_type, config, member, guild)
         file_attachment = None
         if event_type in ("welcome", "leave", "boost") and not config.get("image_url"):
             avatar_url = member.display_avatar.url if getattr(member, "display_avatar", None) else None
@@ -238,7 +228,26 @@ class ServerEvents(commands.Cog):
                 member_count=member_count,
             )
             if img_buf is not None:
-                file_attachment = discord.File(img_buf, filename=f"{event_type}_banner.png")
+                filename = f"{event_type}_banner.png"
+                file_attachment = discord.File(img_buf, filename=filename)
+                if embed is not None:
+                    embed.set_image(url=f"attachment://{filename}")
+        return content, embed, file_attachment
+
+    async def _send_event(self, event_type, member, guild):
+        config = await self.db.get_event_config(guild.id, event_type)
+        if not config or not config["is_enabled"]:
+            return False, "Event tidak aktif atau belum dikonfigurasi."
+        channel, issue = self._get_channel_issue(guild, config)
+        if issue:
+            return False, issue
+        try:
+            content, embed, file_attachment = await self._prepare_event_delivery(guild, member, event_type, config)
+        except ValueError as exc:
+            logger = getattr(self.bot, "logger", None)
+            if logger:
+                logger.error("EVENT_PAYLOAD_INVALID", "Konfigurasi event melebihi batas Discord", error_obj=exc, event_type=event_type)
+            return False, str(exc)
         try:
             await channel.send(content=content or None, embed=embed, file=file_attachment)
             return True, None
@@ -353,37 +362,39 @@ class ServerEvents(commands.Cog):
     @app_commands.choices(event_type=EVENT_TYPES)
     @app_commands.checks.has_permissions(administrator=True)
     async def preview_event(self, interaction, event_type: app_commands.Choice[str]):
+        await interaction.response.defer(ephemeral=True)
         config = await self.db.get_event_config(interaction.guild_id, event_type.value)
         if not config:
-            await send_interaction_error(interaction, f"Event {event_type.name} belum dikonfigurasi. Jalankan /event setup terlebih dahulu.")
+            await interaction.followup.send(f"Event {event_type.name} belum dikonfigurasi. Jalankan /event setup terlebih dahulu.", ephemeral=True)
             return
         try:
-            content, embed = self._build_event_payload(event_type.value, config, interaction.user, interaction.guild)
+            content, embed, file_attachment = await self._prepare_event_delivery(interaction.guild, interaction.user, event_type.value, config)
         except ValueError as exc:
-            await send_interaction_error(interaction, f"Konfigurasi event perlu diperbaiki: {exc}")
+            await interaction.followup.send(f"Konfigurasi event perlu diperbaiki: {exc}", ephemeral=True)
             return
-        await send_interaction_message(interaction, content=content or "Preview tidak memiliki pesan teks.", embed=embed)
+        await interaction.followup.send(content=content or None, embed=embed, file=file_attachment, ephemeral=True)
 
     @event_group.command(name="test", description="Kirim simulasi ke channel tujuan setelah konfirmasi.")
     @app_commands.choices(event_type=EVENT_TYPES)
     @app_commands.checks.has_permissions(administrator=True)
     async def test_event(self, interaction, event_type: app_commands.Choice[str]):
+        await interaction.response.defer(ephemeral=True)
         config = await self.db.get_event_config(interaction.guild_id, event_type.value)
         if not config:
-            await send_interaction_error(interaction, f"Event {event_type.name} belum dikonfigurasi. Jalankan /event setup terlebih dahulu.")
+            await interaction.followup.send(f"Event {event_type.name} belum dikonfigurasi. Jalankan /event setup terlebih dahulu.", ephemeral=True)
             return
         channel, issue = self._get_channel_issue(interaction.guild, config)
         if issue:
-            await send_interaction_error(interaction, issue)
+            await interaction.followup.send(issue, ephemeral=True)
             return
         try:
-            content, embed = self._build_event_payload(event_type.value, config, interaction.user, interaction.guild)
+            content, embed, file_attachment = await self._prepare_event_delivery(interaction.guild, interaction.user, event_type.value, config)
         except ValueError as exc:
-            await send_interaction_error(interaction, f"Konfigurasi event perlu diperbaiki: {exc}")
+            await interaction.followup.send(f"Konfigurasi event perlu diperbaiki: {exc}", ephemeral=True)
             return
-        view = EventTestView(interaction.user.id, channel, content, embed)
+        view = EventTestView(interaction.user.id, channel, content, embed, file_attachment=file_attachment)
         state = "aktif" if config["is_enabled"] else "nonaktif"
-        await send_interaction_message(interaction, content=f"Simulasi {event_type.name} akan dikirim ke {channel.mention}. Event saat ini {state}. Konfirmasi pengiriman publik.", view=view)
+        await interaction.followup.send(f"Simulasi {event_type.name} akan dikirim ke {channel.mention}. Event saat ini {state}. Konfirmasi pengiriman publik.", view=view, ephemeral=True)
         view.message = await interaction.original_response()
 
     @event_group.command(name="show", description="Lihat status, isi, dan kesiapan pengiriman event.")
@@ -411,7 +422,11 @@ class ServerEvents(commands.Cog):
             embed.add_field(name="Deskripsi embed", value="Diatur" if config["embed_description"] else "Kosong", inline=False)
             embed.add_field(name="Warna", value=f"#{(config['embed_color'] or discord.Color.blue().value):06X}", inline=True)
         if config["image_url"]:
-            embed.add_field(name="Gambar", value="Diatur; URL lengkap dan preview dikirim di bawah.", inline=False)
+            embed.add_field(name="Visual / Gambar", value="Custom Image URL (preview dikirim di bawah).", inline=False)
+        elif event_type.value in ("welcome", "leave", "boost"):
+            embed.add_field(name="Visual / Gambar", value="Banner Dinamis Jiromi (otomatis)", inline=False)
+        else:
+            embed.add_field(name="Visual / Gambar", value="Tidak ada", inline=False)
         if issue:
             embed.add_field(name="Perlu diperbaiki", value=issue, inline=False)
         else:

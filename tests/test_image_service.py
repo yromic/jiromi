@@ -118,6 +118,31 @@ class TestImageService(unittest.IsolatedAsyncioTestCase):
             path = _resolve_badge_icon_path(bid)
             self.assertTrue(path.endswith(f"{bid}.png"), f"Expected {bid}.png, got {path}")
 
+    async def test_server_events_embed_attaches_dynamic_banner(self):
+        from types import SimpleNamespace
+        from cogs.server_events import ServerEvents
+
+        cog = ServerEvents(bot=None, db=None)
+        guild = SimpleNamespace(name="Test Server", member_count=42, premium_subscription_count=2)
+        member = SimpleNamespace(
+            mention="<@123>",
+            display_name="Tester",
+            name="tester",
+            display_avatar=SimpleNamespace(url=""),
+        )
+        config = {
+            "use_embed": 1,
+            "message_text": "Halo {member}",
+            "embed_title": "Selamat Datang",
+            "embed_description": "Di {server}",
+            "embed_color": 0x5865F2,
+            "image_url": None,
+        }
+        content, embed, file_attachment = await cog._prepare_event_delivery(guild, member, "welcome", config)
+        self.assertIsNotNone(embed)
+        self.assertIsNotNone(file_attachment)
+        self.assertEqual(embed.image.url, "attachment://welcome_banner.png")
+
 
 if __name__ == "__main__":
     unittest.main()
