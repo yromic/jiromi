@@ -9,7 +9,7 @@ from utils.logger import JiromiLogger
 import signal
 import threading
 from typing import Any, Dict
-from health_server import HealthServer
+from services.dashboard_api import DashboardHTTPServer
 
 load_dotenv()  
 
@@ -32,7 +32,7 @@ class PresenceBot(commands.Bot):
 
         self.shutdown_complete = asyncio.Event()
         self.health_ready = threading.Event()
-        self.health_server = HealthServer(self.health_ready)
+        self.health_server = DashboardHTTPServer(self)
 
         self.stats_buffer = {
             "chat_xp_events": 0,
@@ -92,18 +92,22 @@ async def perform_graceful_shutdown(bot):
     if bot.is_shutting_down: return
     bot.is_shutting_down = True
     bot.health_ready.clear()
-    bot.health_server.stop()
+    await bot.health_server.stop()
     
     print("\n[SHUTDOWN] Shutdown Signal Received. Preparing Cleanup...")
     
-    cogs_to_stop = ["Leveling", "WeeklyStats", "Monitor"]
+    cogs_to_stop = [
+        ("Leveling", "cogs.leveling"),
+        ("WeeklyStats", "cogs.weekly_stats"),
+        ("Monitor", "cogs.monitor"),
+        ("AICompanionCog", "cogs.ai_companion"),
+    ]
     print("[SHUTDOWN] Stopping background loops...")
     
-    for cog_name in cogs_to_stop:
+    for cog_name, ext_name in cogs_to_stop:
         if bot.get_cog(cog_name):
             try:
-
-                await bot.unload_extension(f"cogs.{cog_name.lower() if cog_name != 'WeeklyStats' else 'weekly_stats'}")
+                await bot.unload_extension(ext_name)
             except Exception as e:
                 print(f"[WARN] Gagal stop {cog_name}: {e}")
 
@@ -165,8 +169,8 @@ async def main():
     bot = PresenceBot()
 
     try:
-        # Start before Discord login so Render can detect the port immediately.
-        bot.health_server.start()
+        # Start before Discord login so Fly.io/Render can detect the port immediately.
+        await bot.health_server.start()
         await bot.login(token)
         register_signals(bot)
         
