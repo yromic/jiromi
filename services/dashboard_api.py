@@ -336,9 +336,9 @@ def create_dashboard_app(bot: Any) -> web.Application:
         )
         global_rank, total_active = await b.db.get_guild_weekly_rank(gid, week)
         last_recap_row = await b.db.fetch_one(
-            """SELECT week_key, status, error_text, updated_at
+            """SELECT week_key, status, last_error, posted_at, claimed_at
                FROM weekly_recap_deliveries WHERE guild_id = ?
-               ORDER BY updated_at DESC LIMIT 1""",
+               ORDER BY COALESCE(posted_at, claimed_at) DESC LIMIT 1""",
             (gid,),
         )
 
@@ -359,8 +359,9 @@ def create_dashboard_app(bot: Any) -> web.Application:
             last_recap = {
                 "week_key": last_recap_row["week_key"],
                 "status": last_recap_row["status"],
-                "error_text": last_recap_row["error_text"],
-                "updated_at": last_recap_row["updated_at"],
+                "last_error": last_recap_row["last_error"],
+                "posted_at": last_recap_row["posted_at"],
+                "claimed_at": last_recap_row["claimed_at"],
             }
 
         return web.json_response({
@@ -555,7 +556,7 @@ def create_dashboard_app(bot: Any) -> web.Application:
     async def _build_leveling_response(b: Any, gid: int) -> dict[str, Any]:
         cfg = await b.db.get_guild_config(gid)
         reward_rows = await b.db.fetch_all(
-            "SELECT level, role_id FROM rewards WHERE guild_id = ? ORDER BY level ASC",
+            "SELECT level_required, role_id FROM rewards WHERE guild_id = ? ORDER BY level_required ASC",
             (gid,),
         )
         filter_rows = await b.db.get_filters(gid)
@@ -579,7 +580,7 @@ def create_dashboard_app(bot: Any) -> web.Application:
                 "announce_channel_id": str(cfg["announce_channel_id"]) if (cfg and cfg["announce_channel_id"]) else None,
                 "announcement_mode": cfg["announcement_mode"] if cfg else "balanced",
             },
-            "rewards": [{"level": r["level"], "role_id": str(r["role_id"])} for r in (reward_rows or [])],
+            "rewards": [{"level": r["level_required"], "role_id": str(r["role_id"])} for r in (reward_rows or [])],
             "filters": filters,
         }
 
