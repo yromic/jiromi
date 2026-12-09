@@ -67,7 +67,8 @@ class PresenceBot(commands.Bot):
         await super().close()
 
     async def on_ready(self):
-        self.health_ready.set()
+        if not self.is_shutting_down:
+            self.health_ready.set()
         try:
             await self.change_presence(
                 activity=discord.Activity(
@@ -81,7 +82,7 @@ class PresenceBot(commands.Bot):
         self.logger.info("BOT_READY", f"Connected to {len(self.guilds)} guilds.")
 
     async def on_disconnect(self):
-        self.health_ready.clear()
+        pass
 
     async def on_guild_join(self, guild):
         self.logger.audit(
@@ -111,7 +112,8 @@ class PresenceBot(commands.Bot):
         self.logger.audit("GUILD_LEAVE", f"Left: {guild.name} ({guild.id})")
 
     async def on_resumed(self):
-
+        if not self.is_shutting_down:
+            self.health_ready.set()
         self.logger.audit("GATEWAY", "[RESUME] Session Resumed (Connection unstable but recovered)")
 
 

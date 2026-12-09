@@ -109,8 +109,10 @@ def create_dashboard_app(bot: Any) -> web.Application:
     async def handle_health(request: web.Request) -> web.Response:
         b = request.app["bot"]
         ready = b.health_ready.is_set() if hasattr(b, "health_ready") else True
-        status = 200 if ready else 503
-        body = "ready\n" if ready else "starting\n"
+        closed = b.is_closed() if hasattr(b, "is_closed") else False
+        healthy = bool(ready and not closed)
+        status = 200 if healthy else 503
+        body = "ready\n" if healthy else "starting\n"
         return web.Response(text=body, status=status, content_type="text/plain")
 
     async def post_mutual_guilds(request: web.Request) -> web.Response:
