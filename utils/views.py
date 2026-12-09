@@ -3,6 +3,7 @@ import discord
 from discord import ui
 from typing import Optional
 
+from utils.i18n import get_context_language, t
 from utils.interaction_responses import send_interaction_error
 
 
@@ -16,17 +17,27 @@ class ExecutorView(ui.View):
     2. Timeout handling yang aman (tidak overwrite embed).
     3. Error handling yang spesifik.
     """
-    def __init__(self, author_id: int, timeout: float = 60):
+    def __init__(self, author_id: int, timeout: float = 60, lang: str = "id"):
         super().__init__(timeout=timeout)
         self.author_id = author_id
+        self.lang = lang
         # [FIX 1] Type hint Optional agar editor tidak protes
         self.message: Optional[discord.Message] = None 
 
+    async def _resolve_lang(self, interaction: discord.Interaction) -> str:
+        client = getattr(interaction, "client", None)
+        db = getattr(client, "db", None)
+        guild_id = getattr(interaction, "guild_id", None)
+        if db is not None and hasattr(db, "get_guild_language"):
+            return await get_context_language(db, guild_id)
+        return self.lang
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
+            lang = await self._resolve_lang(interaction)
             await send_interaction_error(
                 interaction,
-                "Akses ditolak. Tombol ini hanya dapat digunakan oleh pembuat perintah.",
+                t(lang, "common.access_denied_executor"),
             )
             return False
         return True
@@ -43,9 +54,10 @@ class ExecutorView(ui.View):
                 guild_id=getattr(interaction, "guild_id", None),
             )
         try:
+            lang = await self._resolve_lang(interaction)
             await send_interaction_error(
                 interaction,
-                "Aksi ini tidak dapat diproses. Coba lagi; jika masalah berulang, jalankan ulang perintahnya.",
+                t(lang, "common.view_error"),
             )
         except (discord.NotFound, discord.HTTPException) as feedback_error:
             if logger:
@@ -64,11 +76,13 @@ class ExecutorView(ui.View):
         # [FIX 3] Error Handling yang tidak 'blind'
         if self.message:
             try:
+                timeout_msg = t(self.lang, "common.timeout_message")
+                timeout_label = t(self.lang, "common.timeout_label")
                 content = self.message.content
                 timeout_content = (
-                    f"{content}\n\n{TIMEOUT_MESSAGE}"
+                    f"{content}\n\n{timeout_msg}"
                     if content
-                    else TIMEOUT_MESSAGE
+                    else timeout_msg
                 )
 
                 if len(timeout_content) <= MAX_MESSAGE_CONTENT:
@@ -77,7 +91,7 @@ class ExecutorView(ui.View):
                     if len(self.children) < 25:
                         self.add_item(
                             ui.Button(
-                                label="Waktu habis",
+                                label=timeout_label,
                                 style=discord.ButtonStyle.secondary,
                                 disabled=True,
                             )
@@ -85,10 +99,10 @@ class ExecutorView(ui.View):
                     else:
                         for child in self.children:
                             if isinstance(child, ui.Button):
-                                child.label = "Waktu habis"
+                                child.label = timeout_label
                                 break
                             if isinstance(child, ui.Select):
-                                child.placeholder = "Waktu habis"
+                                child.placeholder = timeout_label
                                 break
                     await self.message.edit(view=self)
             except (discord.NotFound, discord.Forbidden):

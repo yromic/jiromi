@@ -12,6 +12,7 @@ import discord
 from aiohttp import web
 
 from services.image_service import render_event_banner, render_weekly_recap
+from utils.i18n import SUPPORTED_LANGUAGES
 
 EVENT_TYPES = ("welcome", "leave", "boost", "ban")
 BANNER_EVENT_TYPES = ("welcome", "leave", "boost")
@@ -168,10 +169,48 @@ def create_dashboard_app(bot: Any) -> web.Application:
             events[et] = _format_event_config(row)
 
         weekly_row = await b.db.get_weekly_config(gid)
+        lang = await b.db.get_guild_language(gid) if hasattr(b.db, "get_guild_language") else "id"
         return web.json_response({
+            "language": lang,
             "events": events,
             "weekly": _format_weekly_config(weekly_row),
         })
+
+    async def get_guild_language(request: web.Request) -> web.Response:
+        gid = _parse_guild_id(request.match_info["guild_id"])
+        if gid is None:
+            return web.json_response({"error": "Invalid guild_id"}, status=400)
+
+        b = request.app["bot"]
+        if b.get_guild(gid) is None:
+            return web.json_response({"error": "Guild not found"}, status=404)
+
+        lang = await b.db.get_guild_language(gid)
+        return web.json_response({"language": lang})
+
+    async def put_guild_language(request: web.Request) -> web.Response:
+        gid = _parse_guild_id(request.match_info["guild_id"])
+        if gid is None:
+            return web.json_response({"error": "Invalid guild_id"}, status=400)
+
+        b = request.app["bot"]
+        if b.get_guild(gid) is None:
+            return web.json_response({"error": "Guild not found"}, status=404)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "JSON body must be an object"}, status=400)
+
+        language = payload.get("language")
+        if not isinstance(language, str) or language not in SUPPORTED_LANGUAGES:
+            return web.json_response({"error": "language must be 'id' or 'en'"}, status=400)
+
+        await b.db.set_guild_language(gid, language)
+        return web.json_response({"language": language})
 
     async def put_event_config(request: web.Request) -> web.Response:
         gid = _parse_guild_id(request.match_info["guild_id"])
@@ -429,12 +468,17 @@ def create_dashboard_app(bot: Any) -> web.Application:
 
         name = request.query.get("name") or fallback_name
         avatar = request.query.get("avatar") or fallback_avatar
+        q_lang = request.query.get("lang")
+        lang = q_lang if q_lang in SUPPORTED_LANGUAGES else (
+            await b.db.get_guild_language(gid) if hasattr(b.db, "get_guild_language") else "id"
+        )
 
         buf = await render_event_banner(
             variant=event_type,
             avatar_url=avatar,
             display_name=name,
             member_count=guild.member_count or 0,
+            lang=lang,
         )
         if buf is None:
             return web.json_response({"error": "Failed to render banner preview"}, status=500)
@@ -472,11 +516,17 @@ def create_dashboard_app(bot: Any) -> web.Application:
                 "xp": row["weekly_xp"],
             })
 
+        q_lang = request.query.get("lang")
+        lang = q_lang if q_lang in SUPPORTED_LANGUAGES else (
+            await b.db.get_guild_language(gid) if hasattr(b.db, "get_guild_language") else "id"
+        )
+
         buf = await render_weekly_recap(
             week_period=week,
             server_rank=rank,
             total_active_servers=total,
             entries=entries,
+            lang=lang,
         )
         if buf is None:
             return web.json_response({"error": "Failed to render weekly recap preview"}, status=500)
@@ -731,6 +781,8 @@ def create_dashboard_app(bot: Any) -> web.Application:
     app.router.add_post("/api/guilds/mutual", post_mutual_guilds)
     app.router.add_get("/api/guilds/{guild_id}/channels", get_guild_channels)
     app.router.add_get("/api/guilds/{guild_id}/config", get_guild_config)
+    app.router.add_get("/api/guilds/{guild_id}/language", get_guild_language)
+    app.router.add_put("/api/guilds/{guild_id}/language", put_guild_language)
     app.router.add_put("/api/guilds/{guild_id}/events/{event_type}", put_event_config)
     app.router.add_put("/api/guilds/{guild_id}/weekly", put_weekly_config)
     app.router.add_get("/api/guilds/{guild_id}/overview", get_guild_overview)

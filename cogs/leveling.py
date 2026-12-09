@@ -5,6 +5,7 @@ import time
 import itertools
 from datetime import datetime, timezone
 from utils.badge_data import BADGE_ICONS, BADGE_META
+from utils.i18n import get_context_language, t
 
 class Leveling(commands.Cog):
     def __init__(self, bot, db):
@@ -199,28 +200,39 @@ class Leveling(commands.Cog):
 
         # [HELPER BARU] Fungsi Notifikasi "Jiromi Style"
         # (Fungsi send_achiev_msg yang lama SUDAH DIHAPUS karena tidak dipakai)
-        async def send_badge_notification(badge_id, extra=None):
+        async def send_badge_notification(badge_id, extra_title=None):
             # Cek Config Channel
             if not config['announce_channel_id']: return
             channel = member.guild.get_channel(config['announce_channel_id'])
             if not channel: return
             if not channel.permissions_for(member.guild.me).send_messages: return
 
+            lang = await get_context_language(self.db, member.guild.id)
+
             # Ambil Data dari Source of Truth
             icon = BADGE_ICONS.get(badge_id, "🏅")
-            meta = BADGE_META.get(badge_id, {"name": "Unknown", "short_desc": "Badge baru."})
+            meta = BADGE_META.get(badge_id, {"name": t(lang, "leveling.badges.unknown_name"), "short_desc": t(lang, "leveling.badges.unknown_desc")})
+
+            short_key = f"leveling.badges.items.{badge_id}.short_desc"
+            short_desc = t(lang, short_key)
+            if short_desc == short_key:
+                short_desc = meta["short_desc"]
 
             # Rakit Pesan (Bisikan, bukan Teriak)
             lines = [
                 f"{icon} **{meta['name']}**",
-                f"{member.mention} — {meta['short_desc']}" 
+                f"{member.mention} — {short_desc}" 
             ]
 
             if "detail" in meta:
-                lines.append(f"*{meta['detail']}*") 
+                detail_key = f"leveling.badges.items.{badge_id}.detail"
+                detail_txt = t(lang, detail_key)
+                if detail_txt == detail_key:
+                    detail_txt = meta["detail"]
+                lines.append(f"*{detail_txt}*") 
             
-            if extra:
-                lines.append(f"\n{extra}") 
+            if extra_title:
+                lines.append(f"\n{t(lang, 'leveling.badges.unlocked_title', title=extra_title)}") 
 
             try:
                 await channel.send("\n".join(lines))
@@ -236,7 +248,7 @@ class Leveling(commands.Cog):
         if total_mins >= 1:
             if await self.db.unlock_badge(member.id, member.guild.id, "badge_echo_mark"):
                 await self.db.unlock_title(member.id, member.guild.id, "title_echo_bearer")
-                await send_badge_notification("badge_echo_mark", extra="Mendapatkan Title: **[Echo Bearer]**")
+                await send_badge_notification("badge_echo_mark", extra_title="Echo Bearer")
 
         if total_mins >= 1000:
             if await self.db.unlock_badge(member.id, member.guild.id, "badge_sound_sigil"):
@@ -245,18 +257,18 @@ class Leveling(commands.Cog):
         if streak_now >= 7:
             if await self.db.unlock_badge(member.id, member.guild.id, "badge_unbroken_seal"):
                 await self.db.unlock_title(member.id, member.guild.id, "title_unbroken")
-                await send_badge_notification("badge_unbroken_seal", extra="Mendapatkan Title: **[Unbroken]**")
+                await send_badge_notification("badge_unbroken_seal", extra_title="Unbroken")
 
         if old_total_mins < 3000 <= total_mins:
             if await self.db.unlock_badge(member.id, member.guild.id, "badge_quiet_anchor"):
                 await self.db.unlock_title(member.id, member.guild.id, "title_waykeeper")
-                await send_badge_notification("badge_quiet_anchor", extra="Mendapatkan Title: **[Waykeeper]**")
+                await send_badge_notification("badge_quiet_anchor", extra_title="Waykeeper")
 
         old_streak = streak_now - 1
         if old_streak < 30 <= streak_now: 
             if await self.db.unlock_badge(member.id, member.guild.id, "badge_steady_flame"):
                 await self.db.unlock_title(member.id, member.guild.id, "title_the_steady")
-                await send_badge_notification("badge_steady_flame", extra="Mendapatkan Title: **[The Steady]**")
+                await send_badge_notification("badge_steady_flame", extra_title="The Steady")
 
         return True
 
@@ -391,34 +403,31 @@ class Leveling(commands.Cog):
             return
 
         # --- LOGIKA PESAN SPESIAL ---
+        lang = await get_context_language(self.db, member.guild.id)
         
         # KONDISI 1: DAPAT ROLE (Spesial / Mewah)
         # Ini akan jalan di mode 'Balanced' DAN 'Loud' saat user dapat role.
         if new_role:
             embed = discord.Embed(
-                title="Pencapaian baru",
-                description=(
-                    f"Selamat {member.mention}! Dedikasimu luar biasa.\n"
-                    f"Kamu telah mencapai **Level {level}** dan mendapatkan gelar baru:\n\n"
-                    f"# {new_role.mention}"
-                ),
+                title=t(lang, "leveling.announcement.role_title"),
+                description=t(lang, "leveling.announcement.role_description", member=member.mention, level=level, role=new_role.mention),
                 color=discord.Color.gold() # Warna Emas agar terasa premium
             )
             embed.set_thumbnail(url=member.display_avatar.url)
-            embed.set_footer(text="Teruslah aktif untuk hadiah berikutnya!")
+            embed.set_footer(text=t(lang, "leveling.announcement.role_footer"))
             
             try:
                 # Kirim dengan mention user di luar embed agar notif masuk
                 await channel.send(content=member.mention, embed=embed)
             except discord.Forbidden:
                 # Fallback jika bot tidak punya izin embed
-                await channel.send(f"Selamat {member.mention}! Kamu naik ke **Level {level}** dan mendapat role **{new_role.name}**!")
+                await channel.send(t(lang, "leveling.announcement.role_fallback", member=member.mention, level=level, role_name=new_role.name))
 
         # KONDISI 2: LEVEL UP BIASA (Standar)
         # Ini hanya jalan di mode 'Loud' saat user naik level tapi TIDAK dapat role.
         else:
             # Pesan teks simple agar tidak spam visual
-            msg = f"Selamat {member.mention}, kamu naik ke **Level {level}**."
+            msg = t(lang, "leveling.announcement.loud", member=member.mention, level=level)
             await channel.send(msg)
 
     @voice_heartbeat.before_loop
@@ -436,21 +445,14 @@ class Leveling(commands.Cog):
             return
 
         # 2. Siapkan Pesan (Sesuai Blueprint Senior)
+        lang = await get_context_language(self.db, member.guild.id)
         embed = discord.Embed(
-            title="Aku Jiromi",
-            description=(
-                f"Hai {member.name},\n"
-                "aku Jiromi.\n"
-                "Aku hadir di berbagai komunitas untuk menemani perjalanan kecil yang sering luput dari perhatian —\n\n"
-                "obrolan singkat, waktu bersama di voice, dan kehadiran yang konsisten.\n"
-                "Tidak ada keharusan untuk bersaing.\n\n"
-                "Tidak ada tuntutan untuk aktif.\n\n"
-                "Setiap langkah punya ritmenya sendiri."
-            ),
+            title=t(lang, "leveling.intro.title"),
+            description=t(lang, "leveling.intro.description", name=member.name),
             color=discord.Color.from_rgb(240, 240, 240) # Warna netral/lembut (sesuai selera)
         )
         # Footer context (Penting agar user tau trigger-nya)
-        embed.set_footer(text=f"Pesan ini muncul karena aktivitas pertamamu di {member.guild.name}")
+        embed.set_footer(text=t(lang, "leveling.intro.footer", guild_name=member.guild.name))
 
         # 3. Kirim DM (Fail Silent)
         try:

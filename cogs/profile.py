@@ -6,6 +6,7 @@ from discord.ext import commands
 from utils.math_utils import xp_for_next_level
 from services.image_service import render_profile_bento, render_rank_card
 from utils.badge_data import BADGE_ICONS, BADGE_META, TITLE_META
+from utils.i18n import format_duration, get_context_language, t
 from utils.interaction_responses import send_interaction_error
 from utils.views import ExecutorView
 
@@ -37,7 +38,10 @@ class Profile(commands.Cog):
         # Ini memberitahu Discord: "Sabar ya, lagi loading".
         # Bot punya waktu 15 menit, bukan cuma 3 detik.
         await interaction.response.defer()
+        if interaction.guild is None:
+            return await interaction.followup.send(t("en", "common.guild_only"), ephemeral=True)
 
+        lang = await get_context_language(self.db, interaction.guild.id)
         member = member or interaction.user
         
         # 1. Ambil Context Ranking
@@ -48,7 +52,7 @@ class Profile(commands.Cog):
         if not rank_pos:
             # [FIX 2] Gunakan followup.send karena sudah di-defer
             return await interaction.followup.send(
-                "Belum ada peringkat untuk member ini. Mulai kumpulkan aktivitas lalu coba lagi.",
+                t(lang, "profile.rank_no_data"),
                 ephemeral=True,
             )
 
@@ -92,6 +96,7 @@ class Profile(commands.Cog):
             chat_count=chat_count,
             voice_hours=v_hours,
             voice_mins=v_rem_mins,
+            lang=lang,
         )
         if img_buf is not None:
             await interaction.followup.send(file=discord.File(img_buf, filename="rank_card.png"))
@@ -100,26 +105,22 @@ class Profile(commands.Cog):
         # Fallback: Render Embed (Warna Slate/Abu kebiruan)
         embed = discord.Embed(color=discord.Color.from_rgb(96, 125, 139)) 
         
-        embed.set_author(name=f"Rank di {interaction.guild.name}", icon_url=member.display_avatar.url)
+        embed.set_author(name=t(lang, "profile.rank_author", guild_name=interaction.guild.name), icon_url=member.display_avatar.url)
         embed.title = f"{member.display_name}{title_str}"
 
         # BLOK 1: Posisi
         embed.add_field(
-            name="Peringkat",
-            value=f"#**{rank_pos}** dari {total_members} member",
+            name=t(lang, "profile.rank_field_position"),
+            value=t(lang, "profile.rank_field_position_val", rank=rank_pos, total=total_members),
             inline=True,
         )
 
         # BLOK 2: Status Singkat
-        voice_str = f"{user_data['total_voice_mins']}m"
-        if user_data['total_voice_mins'] > 60:
-            h = user_data['total_voice_mins'] // 60
-            m = user_data['total_voice_mins'] % 60
-            voice_str = f"{h}j {m}m"
+        voice_str = format_duration(user_data['total_voice_mins'], lang)
 
         embed.add_field(
-            name="Aktivitas",
-            value=f"Level {user_data['level']}\nVoice {voice_str}",
+            name=t(lang, "profile.rank_field_activity"),
+            value=t(lang, "profile.rank_field_activity_val", level=user_data['level'], voice=voice_str),
             inline=True,
         )
 
@@ -129,19 +130,19 @@ class Profile(commands.Cog):
             above_lines = [f"#{rank_pos - (i+1)} <@{r['user_id']}>" for i, r in enumerate(reversed(above))]
             above_str = "\n".join(above_lines)
         else:
-            above_str = "*Puncak Server*"
+            above_str = t(lang, "profile.rank_top_of_server")
 
         # Tetangga Bawah
         if below:
             below_lines = [f"#{rank_pos + (i+1)} <@{r['user_id']}>" for i, r in enumerate(below)]
             below_str = "\n".join(below_lines)
         else:
-            below_str = "*Dasar Server*"
+            below_str = t(lang, "profile.rank_bottom_of_server")
         
-        embed.add_field(name="Member di atas", value=above_str, inline=True)
-        embed.add_field(name="Member di bawah", value=below_str, inline=True)
+        embed.add_field(name=t(lang, "profile.rank_field_above"), value=above_str, inline=True)
+        embed.add_field(name=t(lang, "profile.rank_field_below"), value=below_str, inline=True)
 
-        embed.set_footer(text="Peringkat saat ini. Gunakan /profile untuk melihat perjalanan member.")
+        embed.set_footer(text=t(lang, "profile.rank_footer"))
         
         # [FIX 3] Kirim menggunakan followup, bukan response.send_message
         await interaction.followup.send(embed=embed)
@@ -154,6 +155,10 @@ class Profile(commands.Cog):
     @app_commands.describe(member="Pilih member untuk melihat perjalanan dan pencapaiannya.")
     async def profile(self, interaction: discord.Interaction, member: discord.Member = None):
         await interaction.response.defer()
+        if interaction.guild is None:
+            return await interaction.followup.send(t("en", "common.guild_only"), ephemeral=True)
+
+        lang = await get_context_language(self.db, interaction.guild.id)
         member = member or interaction.user
 
         # 1. AMBIL DATA DULU (Database Call Harus Paling Atas)
@@ -162,7 +167,7 @@ class Profile(commands.Cog):
         active_title, badges, _ = await self.db.get_user_gamification_profile(member.id, interaction.guild.id)
 
         # 2. PROSES LOGIKA TITLE (Safe Render)
-        title_text = "Warga" # Default value
+        title_text = t(lang, "profile.default_title")
 
         if active_title:
             # Coba ambil dari META pusat
@@ -176,9 +181,9 @@ class Profile(commands.Cog):
         if member.joined_at:
             delta = discord.utils.utcnow() - member.joined_at
             days_joined = delta.days
-            journey_str = f"Bersama selama {days_joined} hari"
+            journey_str = t(lang, "profile.journey_days", days=days_joined)
         else:
-            journey_str = "Baru saja bergabung"
+            journey_str = t(lang, "profile.journey_recent")
 
         lvl = user_data['level']
         xp = user_data['xp']
@@ -190,43 +195,40 @@ class Profile(commands.Cog):
         ratio = current / needed if needed > 0 else 1
         filled = max(0, min(10, int(ratio * 10)))
         bar = "▓" * filled + "░" * (10 - filled)
-        fmt = lambda value: f"{value:,}".replace(",", ".")
+        fmt = (lambda value: f"{value:,}".replace(",", ".")) if lang == "id" else (lambda value: f"{value:,}")
 
         # 4. MULAI BIKIN EMBED
         embed = discord.Embed(color=discord.Color.from_rgb(129, 199, 132))
         
         embed.set_thumbnail(url=member.display_avatar.url)
-        embed.title = f"Profil {member.display_name}"
+        embed.title = t(lang, "profile.title", name=member.display_name)
 
         embed.add_field(
-            name="Member",
+            name=t(lang, "profile.field_member"),
             value=f"{member.mention}\n{journey_str}",
             inline=False,
         )
 
         # BLOK 2: Kehadiran
         v_mins = user_data['total_voice_mins']
-        if v_mins < 60: voice_desc = "Pendengar baru"
-        elif v_mins < 600: voice_desc = "Aktif bersuara"
-        else: voice_desc = "Suara familiar komunitas"
+        if v_mins < 60: voice_desc = t(lang, "profile.voice_desc_low")
+        elif v_mins < 600: voice_desc = t(lang, "profile.voice_desc_mid")
+        else: voice_desc = t(lang, "profile.voice_desc_high")
         
         chat_count = user_data.get('total_chat_events', 0)
-        if chat_count < 50: chat_desc = "Menyapa sesekali"
-        elif chat_count < 500: chat_desc = "Aktif berdiskusi"
-        else: chat_desc = "Aktif merangkai percakapan"
+        if chat_count < 50: chat_desc = t(lang, "profile.chat_desc_low")
+        elif chat_count < 500: chat_desc = t(lang, "profile.chat_desc_mid")
+        else: chat_desc = t(lang, "profile.chat_desc_high")
 
         embed.add_field(
             name=f"Level {lvl}",
-            value=f"`{bar}`\n{fmt(remaining)} XP lagi menuju level berikutnya.",
+            value=f"`{bar}`\n" + t(lang, "profile.level_progress", remaining=fmt(remaining)),
             inline=False
         )
 
         embed.add_field(
-            name="Aktivitas",
-            value=(
-                f"Voice: {voice_desc} ({v_mins} menit)\n"
-                f"Chat: {chat_desc} ({chat_count:,} event XP chat diterima)"
-            ),
+            name=t(lang, "profile.field_activity"),
+            value=t(lang, "profile.field_activity_val", voice_desc=voice_desc, voice_mins=v_mins, chat_desc=chat_desc, chat_count=chat_count),
             inline=False,
         )
 
@@ -241,7 +243,7 @@ class Profile(commands.Cog):
         for f in (top_friends or []):
             f_member = interaction.guild.get_member(f['friend_id'])
             f_mins = f['together_voice_mins']
-            f_dur = f"{f_mins // 60}j {f_mins % 60}m" if f_mins >= 60 else f"{f_mins}m"
+            f_dur = format_duration(f_mins, lang)
             buddy_entries.append({
                 "name": f_member.display_name if f_member else f"User-{f['friend_id']}",
                 "avatar_url": f_member.display_avatar.url if f_member else None,
@@ -264,6 +266,7 @@ class Profile(commands.Cog):
             chat_count=chat_count,
             voice_buddies=buddy_entries,
             badges=badges or [],
+            lang=lang,
         )
         if img_buf is not None:
             await interaction.followup.send(file=discord.File(img_buf, filename="profile_bento.png"))
@@ -273,19 +276,15 @@ class Profile(commands.Cog):
             medals = ["🥇", "🥈", "🥉"]
             lines = []
             for i, f in enumerate(top_friends):
-                mins = f['together_voice_mins']
-                if mins >= 60:
-                    dur_str = f"{mins // 60}j {mins % 60}m"
-                else:
-                    dur_str = f"{mins}m"
+                dur_str = format_duration(f['together_voice_mins'], lang)
                 medal = medals[i] if i < len(medals) else f"#{i+1}"
-                lines.append(f"{medal} <@{f['friend_id']}> — `{dur_str} bersama`")
+                lines.append(f"{medal} <@{f['friend_id']}> — `{t(lang, 'profile.friend_together', duration=dur_str)}`")
             friends_val = "\n".join(lines)
         else:
-            friends_val = "*Belum ada riwayat voice bersama member lain.*"
+            friends_val = t(lang, "profile.friends_empty")
 
         embed.add_field(
-            name="Teman Terdekat (Voice)",
+            name=t(lang, "profile.field_friends"),
             value=friends_val,
             inline=False,
         )
@@ -306,28 +305,31 @@ class Profile(commands.Cog):
             
             badge_list = []
             for b in badges[:5]: 
-                icon = self.BADGE_ICONS.get(b, "Lencana")
+                icon = self.BADGE_ICONS.get(b, t(lang, "profile.badge_fallback"))
                 name = BADGE_NAMES.get(b, b.replace("_", " ").title())
                 badge_list.append(f"{icon} **{name}**")
             
             milestone_str = "\n".join(badge_list)
         else:
-            milestone_str = "Belum ada lencana. Tetap aktif untuk mendapatkannya."
+            milestone_str = t(lang, "profile.badges_empty")
             
-        embed.add_field(name="Lencana", value=milestone_str, inline=False)
-        embed.add_field(name="Title aktif", value=title_text, inline=False)
+        embed.add_field(name=t(lang, "profile.field_badges"), value=milestone_str, inline=False)
+        embed.add_field(name=t(lang, "profile.field_active_title"), value=title_text, inline=False)
 
-        embed.set_footer(text="Gunakan /rank untuk melihat posisi member di server.")
+        embed.set_footer(text=t(lang, "profile.profile_footer"))
 
         await interaction.followup.send(embed=embed)
 
     @title_group.command(name="list", description="Lihat koleksi title yang sudah dibuka.")
     async def title_list(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            return await send_interaction_error(interaction, t("en", "common.guild_only"))
+        lang = await get_context_language(self.db, interaction.guild.id)
         active_title, _, titles_owned = await self.db.get_user_gamification_profile(interaction.user.id, interaction.guild.id)
         
         if not titles_owned:
             return await interaction.response.send_message(
-                "Kamu belum memiliki title. Tetap aktif untuk membuka title baru.",
+                t(lang, "profile.title_none_owned"),
                 ephemeral=True,
             )
             
@@ -335,26 +337,32 @@ class Profile(commands.Cog):
             active_meta = TITLE_META.get(active_title)
             active_name = active_meta['name'] if active_meta else active_title.replace("title_", "").replace("_", " ").title()
         else:
-            active_name = "Tidak ada"
+            active_name = t(lang, "profile.title_none_active")
 
-        desc = f"Title aktif: **{active_name}**\nGunakan `/title select` untuk mengubahnya.\n\n"
+        desc = t(lang, "profile.title_list_header", active=active_name)
         for t_id in titles_owned:
             # [FIX] Ambil dari TITLE_META
             meta = TITLE_META.get(t_id)
             if meta:
-                desc += f"**{meta['name']}** — *{meta['desc']}*\n"
+                localized_desc = t(lang, f"profile.titles.{t_id}")
+                title_desc = meta['desc'] if localized_desc == f"profile.titles.{t_id}" else localized_desc
+                desc += f"**{meta['name']}** — *{title_desc}*\n"
             else:
                 # Fallback aman jika title lama
                 clean_name = t_id.replace("title_", "").replace("_", " ").title()
                 desc += f"**{clean_name}**\n"
             
-        embed = discord.Embed(title="Koleksi Title", description=desc, color=discord.Color.green())
+        embed = discord.Embed(title=t(lang, "profile.title_list_embed_title"), description=desc, color=discord.Color.green())
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @title_group.command(name="select", description="Pasang Title agar muncul di sebelah namamu.")
     async def title_select(self, interaction: discord.Interaction):
         # [FIX 1] Defer di awal (Ephemeral karena ini menu pribadi)
         await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None:
+            return await interaction.followup.send(t("en", "common.guild_only"), ephemeral=True)
+
+        lang = await get_context_language(self.db, interaction.guild.id)
 
         # 1. Ambil data title user
         active_title, _, titles_owned = await self.db.get_user_gamification_profile(interaction.user.id, interaction.guild.id)
@@ -362,7 +370,7 @@ class Profile(commands.Cog):
         if not titles_owned:
             # Pakai followup karena sudah defer
              return await interaction.followup.send(
-                 "Kamu belum memiliki title untuk dipilih. Tetap aktif untuk membuka title baru.",
+                 t(lang, "profile.title_none_owned_select"),
                  ephemeral=True,
              )
          
@@ -372,11 +380,11 @@ class Profile(commands.Cog):
             active_meta = TITLE_META.get(active_title)
             active_name = active_meta['name'] if active_meta else active_title.replace("title_", "").replace("_", " ").title()
         else:
-            active_name = "Tidak ada"
+            active_name = t(lang, "profile.title_none_active")
 
-        view = TitleView(self.db, titles_owned, interaction.user.id)
+        view = TitleView(self.db, titles_owned, interaction.user.id, lang=lang)
         await interaction.followup.send(
-            f"Title aktif saat ini: **{active_name}**\nPilih title yang ingin digunakan.",
+            t(lang, "profile.title_select_prompt", active=active_name),
             view=view,
             ephemeral=True,
         )
@@ -385,6 +393,10 @@ class Profile(commands.Cog):
     @app_commands.command(name="leaderboard", description="Lihat 50 member dengan XP tertinggi di server.")
     async def leaderboard(self, interaction: discord.Interaction):
         await interaction.response.defer() # Defer karena query mungkin agak berat
+        if interaction.guild is None:
+            return await interaction.followup.send(t("en", "common.guild_only"), ephemeral=True)
+
+        lang = await get_context_language(self.db, interaction.guild.id)
 
         # 1. Ambil Top 50 Data (XP Descending)
         # Kita ambil total_voice_mins juga sesuai request
@@ -399,7 +411,7 @@ class Profile(commands.Cog):
 
         if not rows:
             return await interaction.followup.send(
-                "Belum ada data aktivitas. Mulai aktif di server lalu buka leaderboard lagi."
+                t(lang, "profile.lb_empty")
             )
 
         # 2. Proses Data (Resolve Nama User)
@@ -418,7 +430,7 @@ class Profile(commands.Cog):
             })
 
         # 3. Tampilkan View Pagination
-        view = LeaderboardView(processed_data, interaction.user.id)
+        view = LeaderboardView(processed_data, interaction.user.id, lang=lang)
         embed = view.create_embed()
         
         await interaction.followup.send(embed=embed, view=view)
@@ -427,6 +439,10 @@ class Profile(commands.Cog):
     @app_commands.command(name="level", description="Lihat level saat ini dan XP yang masih dibutuhkan.")
     @app_commands.describe(member="Pilih member untuk melihat level dan sisa XP-nya.")
     async def level(self, interaction: discord.Interaction, member: discord.Member | None = None):
+        if interaction.guild is None:
+            return await send_interaction_error(interaction, t("en", "common.guild_only"))
+
+        lang = await get_context_language(self.db, interaction.guild.id)
         target = member or interaction.user
         is_self = (target.id == interaction.user.id)
 
@@ -440,31 +456,20 @@ class Profile(commands.Cog):
         # [FIX 1] Cegah nilai negatif dengan max(0, ...)
         remaining = max(0, next_limit - xp)
 
-        # Helper format angka (30.000)
-        def fmt(n): return f"{n:,}".replace(",", ".")
+        # Helper format angka
+        def fmt(n): return f"{n:,}".replace(",", ".") if lang == "id" else f"{n:,}"
 
         # [FIX 2] Cukup cek lvl == 0 (Defensive: abaikan jika ada sisa XP nyasar)
         if lvl == 0:
             if is_self:
-                # [FIX 3] Konsistensi tone reflektif
-                msg = "Level 0\n\nPerjalananmu baru dimulai. Kumpulkan XP untuk mencapai level berikutnya."
+                msg = t(lang, "profile.level0_self")
             else:
-                msg = f"Level 0 — {target.display_name}\n\nPerjalanan member ini baru dimulai. Gunakan /profile untuk melihat aktivitasnya."
+                msg = t(lang, "profile.level0_other", name=target.display_name)
         else:
             if is_self:
-                msg = (
-                    f"Level {lvl}\n\n"
-                    f"XP saat ini: {fmt(xp)}\n"
-                    f"Sisa menuju level berikutnya: {fmt(remaining)} XP.\n"
-                    "Tetap aktif untuk mengumpulkan XP."
-                )
+                msg = t(lang, "profile.level_self", level=lvl, xp=fmt(xp), remaining=fmt(remaining))
             else:
-                msg = (
-                    f"Level {lvl} — {target.display_name}\n\n"
-                    f"XP saat ini: {fmt(xp)}\n"
-                    f"Sisa menuju level berikutnya: {fmt(remaining)} XP.\n"
-                    "Gunakan /profile untuk melihat aktivitas member ini."
-                )
+                msg = t(lang, "profile.level_other", level=lvl, name=target.display_name, xp=fmt(xp), remaining=fmt(remaining))
 
         await interaction.response.send_message(content=msg, ephemeral=is_self)
 
@@ -505,16 +510,22 @@ class Profile(commands.Cog):
         logger = getattr(self.bot, "logger", None)
         if logger:
             logger.error("PROFILE_COMMAND_FAIL", "Profil atau leaderboard tidak dapat dimuat", error_obj=error, guild_id=interaction.guild_id)
-        await send_interaction_error(interaction, "Data profil tidak dapat dimuat sekarang. Coba lagi sebentar lagi.")
+        lang = await get_context_language(self.db, interaction.guild_id)
+        await send_interaction_error(interaction, t(lang, "profile.command_error"))
 
 class TitleSelect(discord.ui.Select):
-    def __init__(self, db, titles_owned): 
+    def __init__(self, db, titles_owned, lang: str = "id"): 
         # [FIX 3] Hapus parameter title_map, kita pakai TITLE_META global
         self.db = db
+        self.lang = lang
         
         options = []
         # Opsi Default
-        options.append(discord.SelectOption(label="Lepas title", value="none", description="Gunakan nama tanpa title."))
+        options.append(discord.SelectOption(
+            label=t(lang, "profile.title_remove_label"),
+            value="none",
+            description=t(lang, "profile.title_remove_desc"),
+        ))
         
         for t_id in titles_owned:
             # [FIX 4] Ambil nama cantik dari TITLE_META (Imported from utils)
@@ -522,11 +533,12 @@ class TitleSelect(discord.ui.Select):
             
             if meta:
                 label_name = meta['name']
-                desc = meta['desc']
+                localized_desc = t(lang, f"profile.titles.{t_id}")
+                desc = meta['desc'] if localized_desc == f"profile.titles.{t_id}" else localized_desc
             else:
                 # Fallback aman jika title ID tidak dikenali
                 label_name = t_id.replace("title_", "").replace("_", " ").title()
-                desc = "Title Legacy"
+                desc = t(lang, "profile.title_legacy_desc")
 
             options.append(discord.SelectOption(
                 label=label_name, 
@@ -534,7 +546,7 @@ class TitleSelect(discord.ui.Select):
                 description=desc[:100] # Limit deskripsi Discord max 100 char
             ))
 
-        super().__init__(placeholder="Pilih title aktif", min_values=1, max_values=1, options=options)
+        super().__init__(placeholder=t(lang, "profile.title_select_placeholder"), min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
         # Value 'none' artinya copot title
@@ -546,9 +558,9 @@ class TitleSelect(discord.ui.Select):
         if new_title:
             meta = TITLE_META.get(new_title)
             display_name = meta['name'] if meta else new_title
-            msg = f"Title aktif diubah ke **{display_name}**."
+            msg = t(self.lang, "profile.title_changed", name=display_name)
         else:
-            msg = "Title aktif dihapus."
+            msg = t(self.lang, "profile.title_cleared")
 
         if self.view:
             self.view.stop()
@@ -556,9 +568,9 @@ class TitleSelect(discord.ui.Select):
         await interaction.response.edit_message(content=msg, view=None)
 
 class TitleView(ExecutorView):
-    def __init__(self, db, titles_owned, author_id):
-        super().__init__(author_id=author_id, timeout=60)
-        self.add_item(TitleSelect(db, titles_owned))
+    def __init__(self, db, titles_owned, author_id, lang: str = "id"):
+        super().__init__(author_id=author_id, timeout=60, lang=lang)
+        self.add_item(TitleSelect(db, titles_owned, lang=lang))
 
     async def on_timeout(self):
         for child in self.children:
@@ -567,38 +579,31 @@ class TitleView(ExecutorView):
         if self.message:
             try:
                 await self.message.edit(
-                    content="Pilihan title sudah berakhir. Jalankan /title select untuk memilih lagi.",
+                    content=t(self.lang, "profile.title_timeout"),
                     view=self,
                 )
             except (discord.NotFound, discord.HTTPException):
                 pass
 
 class LeaderboardView(discord.ui.View):
-    def __init__(self, data, interaction_user_id):
+    def __init__(self, data, interaction_user_id, lang: str = "id"):
         super().__init__(timeout=60)
         self.data = data
         self.per_page = 10
         self.current_page = 0
         self.total_pages = (len(data) - 1) // self.per_page + 1
         self.interaction_user_id = interaction_user_id
+        self.lang = lang
+        self.prev_btn.label = t(lang, "profile.lb_btn_prev")
+        self.next_btn.label = t(lang, "profile.lb_btn_next")
         
         # [FIX RED 1] Simpan referensi pesan buat edit saat timeout
         self.message = None 
         self.update_buttons()
 
     def update_buttons(self):
-        # [FIX ORANGE 1] Logic Tombol yang Aman (Tidak bergantung urutan index)
-        # Kita iterasi children dan cek callback-nya, atau set state langsung di button
-        
-        # Tombol Prev (kita tahu ini tombol pertama yg kita define, tapi biar aman kita set logicnya)
-        # Di sini kita akses item secara spesifik lewat atribut custom class kalau mau,
-        # tapi cara paling simpel dan robust adalah loop children:
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                if child.label == "Sebelumnya":
-                    child.disabled = (self.current_page == 0)
-                elif child.label == "Selanjutnya":
-                    child.disabled = (self.current_page == self.total_pages - 1)
+        self.prev_btn.disabled = (self.current_page == 0)
+        self.next_btn.disabled = (self.current_page == self.total_pages - 1)
 
     def _truncate_text(self, text, max_len):
         """[FIX ORANGE 2] Helper untuk potong nama dengan aman."""
@@ -629,14 +634,7 @@ class LeaderboardView(discord.ui.View):
             
             lvl = row['level']
             voice = row['total_voice_mins']
-            
-            # Format Voice compact
-            if voice < 60:
-                voice_str = f"{voice}m"
-            else:
-                h = voice // 60
-                m = voice % 60
-                voice_str = f"{h}h{m}m"
+            voice_str = format_duration(voice, self.lang)
 
             # Icon Rank
             if rank == 1: r_icon = "🥇"
@@ -647,14 +645,18 @@ class LeaderboardView(discord.ui.View):
             table_str += f"{r_icon} **{name}** — Lv {lvl} · {xp_str} XP · {voice_str} voice\n"
 
         embed = discord.Embed(
-            title="Peringkat Server",
+            title=t(self.lang, "profile.lb_title"),
             description=table_str,
             color=discord.Color.gold()
         )
         embed.set_footer(
-            text=(
-                f"Halaman {self.current_page + 1} dari {self.total_pages}. "
-                f"Menampilkan {len(page_data)} dari {len(self.data)} member."
+            text=t(
+                self.lang,
+                "profile.lb_footer",
+                page=self.current_page + 1,
+                total_pages=self.total_pages,
+                shown=len(page_data),
+                total_members=len(self.data),
             )
         )
         return embed
@@ -669,7 +671,7 @@ class LeaderboardView(discord.ui.View):
         if self.message:
             try:
                 embed = self.create_embed()
-                embed.set_footer(text="Tampilan ini sudah berakhir. Jalankan /leaderboard untuk melihat data terbaru.")
+                embed.set_footer(text=t(self.lang, "profile.lb_timeout_footer"))
                 await self.message.edit(embed=embed, view=self)
             except (discord.NotFound, discord.HTTPException):
                 pass
@@ -679,7 +681,7 @@ class LeaderboardView(discord.ui.View):
         # [FIX GREEN 3] Executor Lock (Udah bener, pertahankan)
         if interaction.user.id != self.interaction_user_id:
             return await interaction.response.send_message(
-                "Tampilan ini dibuat untuk member lain. Jalankan /leaderboard untuk membuka tampilanmu.",
+                t(self.lang, "profile.lb_other_user"),
                 ephemeral=True,
             )
             
@@ -694,7 +696,7 @@ class LeaderboardView(discord.ui.View):
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.interaction_user_id:
             return await interaction.response.send_message(
-                "Tampilan ini dibuat untuk member lain. Jalankan /leaderboard untuk membuka tampilanmu.",
+                t(self.lang, "profile.lb_other_user"),
                 ephemeral=True,
             )
 

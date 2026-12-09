@@ -7,6 +7,8 @@ from typing import Optional
 
 import discord
 
+from utils.i18n import t
+
 DEFAULT_DASHBOARD_URL = "https://jiromi.vercel.app"
 PREFERRED_CHANNEL_KEYWORDS = ("general", "chat", "bot")
 AVOID_CHANNEL_KEYWORDS = ("rule", "announce", "info", "log")
@@ -28,12 +30,14 @@ def get_dashboard_url(guild_id: Optional[int] = None) -> str:
 
 def make_dashboard_button(
     guild_id: Optional[int] = None,
-    label: str = "Buka Web Dashboard",
+    label: Optional[str] = None,
     row: Optional[int] = None,
+    lang: str = "id",
 ) -> discord.ui.Button:
     """Create a Discord link button pointing to the Web Dashboard."""
+    resolved_label = label if label is not None else t(lang, "dashboard.open_button")
     kwargs = {
-        "label": label,
+        "label": resolved_label,
         "style": discord.ButtonStyle.link,
         "url": get_dashboard_url(guild_id),
     }
@@ -45,9 +49,14 @@ def make_dashboard_button(
 class DashboardLinkView(discord.ui.View):
     """Stateless view containing a single link button to the Web Dashboard."""
 
-    def __init__(self, guild_id: Optional[int] = None, label: str = "Buka Web Dashboard"):
+    def __init__(
+        self,
+        guild_id: Optional[int] = None,
+        label: Optional[str] = None,
+        lang: str = "id",
+    ):
         super().__init__(timeout=None)
-        self.add_item(make_dashboard_button(guild_id=guild_id, label=label))
+        self.add_item(make_dashboard_button(guild_id=guild_id, label=label, lang=lang))
 
 
 def _can_send_embed(channel: object, me: object) -> bool:
@@ -89,18 +98,12 @@ def find_welcome_channel(guild: discord.Guild):
     return writable[0]
 
 
-def build_guild_join_embed(guild: discord.Guild) -> discord.Embed:
+def build_guild_join_embed(guild: discord.Guild, lang: str = "id") -> discord.Embed:
     """Create a friendly welcome embed for newly joined servers."""
     embed = discord.Embed(
-        title="Halo! Terima kasih sudah mengundang Jiromi",
-        description=(
-            f"Jiromi siap membantu meramaikan **{guild.name}** dengan fitur komunitas:\n\n"
-            "• **Welcome, Leave & Boost Banner** — Kartu sambutan otomatis dengan desain dinamis.\n"
-            "• **Leveling & Role Rewards** — XP chat & voice anti-farm dengan hadiah role otomatis.\n"
-            "• **Weekly Recap & Leaderboard** — Ringkasan aktivitas mingguan otomatis.\n\n"
-            "Admin dapat mengatur semua fitur di atas dengan mudah melalui Web Dashboard atau `/setup`."
-        ),
+        title=t(lang, "guild_join.title"),
+        description=t(lang, "guild_join.description", guild_name=guild.name),
         color=discord.Color.from_rgb(99, 102, 241),
     )
-    embed.set_footer(text="Gunakan /dashboard atau /help untuk melihat panduan lengkap.")
+    embed.set_footer(text=t(lang, "guild_join.footer"))
     return embed

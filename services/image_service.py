@@ -7,6 +7,8 @@ from functools import lru_cache
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
+from utils.i18n import format_duration, t
+
 logger = logging.getLogger("jiromi.image_service")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -158,6 +160,7 @@ def _render_rank_card_sync(
     chat_count: int,
     voice_hours: int,
     voice_mins: int,
+    lang: str = "id",
 ) -> io.BytesIO:
     template_path = os.path.join(TEMPLATES_DIR, "rank_card.png")
     with Image.open(template_path) as base:
@@ -187,8 +190,10 @@ def _render_rank_card_sync(
     xp_w = draw.textlength(xp_text, font=f_xp)
     draw.text((856 - xp_w, 146), xp_text, font=f_xp, fill="#CBD5E1")
 
-    chat_text = truncate_text(draw, f"{chat_count:,} pesan", f_stat, 146)
-    voice_text = truncate_text(draw, f"{voice_hours}j {voice_mins}m voice", f_stat, 146)
+    hour_unit = "j" if lang == "id" else "h"
+    voice_dur = f"{voice_hours}{hour_unit} {voice_mins}m"
+    chat_text = truncate_text(draw, t(lang, "profile.image.rank_chat", chat_count=chat_count), f_stat, 146)
+    voice_text = truncate_text(draw, t(lang, "profile.image.rank_voice", duration=voice_dur), f_stat, 146)
     draw.text((304, 233), chat_text, font=f_stat, fill="#E2E8F0")
     draw.text((530, 233), voice_text, font=f_stat, fill="#E2E8F0")
 
@@ -211,6 +216,7 @@ async def render_rank_card(
     voice_hours: int,
     voice_mins: int,
     avatar_bytes: bytes | None = None,
+    lang: str = "id",
 ) -> io.BytesIO | None:
     try:
         if avatar_bytes is None and avatar_url:
@@ -228,6 +234,7 @@ async def render_rank_card(
             chat_count,
             voice_hours,
             voice_mins,
+            lang,
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_rank_card failed: %s", exc, exc_info=True)
@@ -250,6 +257,7 @@ def _render_profile_bento_sync(
     chat_count: int,
     voice_buddies: list[dict],
     badges: list[str],
+    lang: str = "id",
 ) -> io.BytesIO:
     template_path = os.path.join(TEMPLATES_DIR, "profile_bento.png")
     with Image.open(template_path) as base:
@@ -271,7 +279,7 @@ def _render_profile_bento_sync(
     draw.text((244, 80), truncate_text(draw, title_text, f_title, 120), font=f_title, fill="#60A5FA")
     draw.text(
         (244, 108),
-        truncate_text(draw, f"Bergabung {days_joined} hari lalu", f_journey, 300),
+        truncate_text(draw, t(lang, "profile.image.joined_days", days=days_joined), f_journey, 300),
         font=f_journey,
         fill="#94A3B8",
     )
@@ -286,15 +294,17 @@ def _render_profile_bento_sync(
     xp_w = draw.textlength(xp_text, font=f_xp)
     draw.text((860 - xp_w, 142), xp_text, font=f_xp, fill="#CBD5E1")
 
+    hour_unit = "j" if lang == "id" else "h"
+    voice_dur = f"{voice_hours}{hour_unit} {voice_mins}m"
     draw.text(
         (260, 215),
-        truncate_text(draw, f"Voice: {voice_hours}j {voice_mins}m", f_stat, 266),
+        truncate_text(draw, t(lang, "profile.image.bento_voice", duration=voice_dur), f_stat, 266),
         font=f_stat,
         fill="#E2E8F0",
     )
     draw.text(
         (578, 215),
-        truncate_text(draw, f"Chat: {chat_count:,} pesan", f_stat, 266),
+        truncate_text(draw, t(lang, "profile.image.bento_chat", chat_count=chat_count), f_stat, 266),
         font=f_stat,
         fill="#E2E8F0",
     )
@@ -343,6 +353,7 @@ async def render_profile_bento(
     voice_buddies: list[dict],
     badges: list[str],
     avatar_bytes: bytes | None = None,
+    lang: str = "id",
 ) -> io.BytesIO | None:
     try:
         if avatar_bytes is None and avatar_url:
@@ -372,10 +383,14 @@ async def render_profile_bento(
             chat_count,
             resolved_buddies,
             badges,
+            lang,
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_profile_bento failed: %s", exc, exc_info=True)
         return None
+
+
+render_profile_card = render_profile_bento
 
 
 def _render_event_banner_sync(
@@ -383,6 +398,7 @@ def _render_event_banner_sync(
     avatar_bytes: bytes | None,
     display_name: str,
     member_count: int,
+    lang: str = "id",
 ) -> io.BytesIO:
     template_map = {
         "welcome": "welcome_banner.png",
@@ -406,11 +422,11 @@ def _render_event_banner_sync(
     draw.text((450 - name_w / 2, 242), name_text, font=f_name, fill="#FFFFFF")
 
     if variant == "leave":
-        subtext = f"Sampai jumpa lagi! (Sisa {member_count} member)"
+        subtext = t(lang, "events.banner.leave", member_count=member_count)
     elif variant == "boost":
-        subtext = "Terima kasih sudah boost server!"
+        subtext = t(lang, "events.banner.boost", member_count=member_count)
     else:
-        subtext = f"Kamu adalah member ke-{member_count}"
+        subtext = t(lang, "events.banner.welcome", member_count=member_count)
 
     sub_text = truncate_text(draw, subtext, f_sub, 760)
     sub_w = draw.textlength(sub_text, font=f_sub)
@@ -428,6 +444,7 @@ async def render_event_banner(
     display_name: str,
     member_count: int,
     avatar_bytes: bytes | None = None,
+    lang: str = "id",
 ) -> io.BytesIO | None:
     try:
         if avatar_bytes is None and avatar_url:
@@ -438,13 +455,14 @@ async def render_event_banner(
             avatar_bytes,
             display_name,
             member_count,
+            lang,
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_event_banner failed: %s", exc, exc_info=True)
         return None
 
 
-def _draw_weekly_podium_and_rows(canvas: Image.Image, draw: ImageDraw.ImageDraw, entries: list[dict]) -> None:
+def _draw_weekly_podium_and_rows(canvas: Image.Image, draw: ImageDraw.ImageDraw, entries: list[dict], lang: str = "id") -> None:
     """Shared helper to draw podium #1-#3 and rows #4-#5 for weekly leaderboard and recap."""
     f_p1_name = get_font("bold", 18)
     f_p23_name = get_font("bold", 16)
@@ -460,8 +478,8 @@ def _draw_weekly_podium_and_rows(canvas: Image.Image, draw: ImageDraw.ImageDraw,
         nm_w = draw.textlength(nm, font=name_font)
         draw.text((cx - nm_w / 2, name_y), nm, font=name_font, fill="#FFFFFF")
 
-        eh, em = divmod(entry.get("voice_mins", 0), 60)
-        st = truncate_text(draw, f"{eh}j {em}m • {entry.get('xp', 0):,} XP", f_p_stat, max_w)
+        dur = format_duration(entry.get("voice_mins", 0), lang)
+        st = truncate_text(draw, t(lang, "weekly.image.podium_stat", duration=dur, xp=entry.get("xp", 0)), f_p_stat, max_w)
         st_w = draw.textlength(st, font=f_p_stat)
         draw.text((cx - st_w / 2, stat_y), st, font=f_p_stat, fill="#CBD5E1")
 
@@ -490,8 +508,8 @@ def _draw_weekly_podium_and_rows(canvas: Image.Image, draw: ImageDraw.ImageDraw,
         nm = truncate_text(draw, entry.get("name", "Member"), f_row_name, 260)
         draw.text((170, nm_y), nm, font=f_row_name, fill="#FFFFFF")
 
-        eh, em = divmod(entry.get("voice_mins", 0), 60)
-        st = f"Voice: {eh}j {em}m  •  Chat: {entry.get('chat_xp', 0):,} XP"
+        dur = format_duration(entry.get("voice_mins", 0), lang)
+        st = t(lang, "weekly.image.row_stat", duration=dur, chat_xp=entry.get("chat_xp", 0))
         draw.text((170, st_y), st, font=f_row_stat, fill="#94A3B8")
 
         xp_str = f"{entry.get('xp', 0):,} XP"
@@ -504,6 +522,7 @@ def _render_weekly_leaderboard_sync(
     total_chat_xp: int,
     global_rank: int,
     entries: list[dict],
+    lang: str = "id",
 ) -> io.BytesIO:
     template_path = os.path.join(TEMPLATES_DIR, "weekly_leaderboard.png")
     with Image.open(template_path) as base:
@@ -512,13 +531,13 @@ def _render_weekly_leaderboard_sync(
     draw = ImageDraw.Draw(canvas)
     f_hdr = get_font("bold", 16)
 
-    vh, vm = divmod(total_voice_mins, 60)
-    draw.text((50, 89), truncate_text(draw, f"{vh}j {vm}m Voice", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
-    draw.text((332, 89), truncate_text(draw, f"{total_chat_xp:,} Chat XP", f_hdr, 236), font=f_hdr, fill="#FFFFFF")
+    voice_dur = format_duration(total_voice_mins, lang)
+    draw.text((50, 89), truncate_text(draw, t(lang, "weekly.image.voice_header", duration=voice_dur), f_hdr, 236), font=f_hdr, fill="#FFFFFF")
+    draw.text((332, 89), truncate_text(draw, t(lang, "weekly.image.chat_header", chat_xp=total_chat_xp), f_hdr, 236), font=f_hdr, fill="#FFFFFF")
     rank_label = f"#{global_rank}" if global_rank > 0 else "-"
     draw.text((614, 89), truncate_text(draw, rank_label, f_hdr, 236), font=f_hdr, fill="#FFFFFF")
 
-    _draw_weekly_podium_and_rows(canvas, draw, entries)
+    _draw_weekly_podium_and_rows(canvas, draw, entries, lang=lang)
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -531,6 +550,7 @@ async def render_weekly_leaderboard(
     total_chat_xp: int,
     global_rank: int,
     entries: list[dict],
+    lang: str = "id",
 ) -> io.BytesIO | None:
     try:
         resolved = []
@@ -546,6 +566,7 @@ async def render_weekly_leaderboard(
             total_chat_xp,
             global_rank,
             resolved,
+            lang,
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_weekly_leaderboard failed: %s", exc, exc_info=True)
@@ -557,6 +578,7 @@ def _render_weekly_recap_sync(
     server_rank: int,
     total_active_servers: int,
     entries: list[dict],
+    lang: str = "id",
 ) -> io.BytesIO:
     template_path = os.path.join(TEMPLATES_DIR, "weekly_recap.png")
     with Image.open(template_path) as base:
@@ -570,12 +592,12 @@ def _render_weekly_recap_sync(
     draw.text((306 - period_w / 2, 32), period_text, font=f_hdr, fill="#FFFFFF")
 
     rank_str = f"#{server_rank}" if server_rank > 0 else "-"
-    summary_raw = f"Peringkat Server: {rank_str} dari {total_active_servers} server aktif"
+    summary_raw = t(lang, "weekly.image.recap_summary", rank=rank_str, total=total_active_servers)
     summary_text = truncate_text(draw, summary_raw, f_hdr, 320)
     summary_w = draw.textlength(summary_text, font=f_hdr)
     draw.text((694 - summary_w / 2, 34), summary_text, font=f_hdr, fill="#F5D0FE")
 
-    _draw_weekly_podium_and_rows(canvas, draw, entries)
+    _draw_weekly_podium_and_rows(canvas, draw, entries, lang=lang)
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
@@ -588,6 +610,7 @@ async def render_weekly_recap(
     server_rank: int,
     total_active_servers: int,
     entries: list[dict],
+    lang: str = "id",
 ) -> io.BytesIO | None:
     try:
         resolved = []
@@ -603,6 +626,7 @@ async def render_weekly_recap(
             server_rank,
             total_active_servers,
             resolved,
+            lang,
         )
     except Exception as exc:
         logger.error("[IMAGE_ERROR] render_weekly_recap failed: %s", exc, exc_info=True)

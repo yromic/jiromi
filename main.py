@@ -11,6 +11,7 @@ import threading
 from typing import Any, Dict
 from services.dashboard_api import DashboardHTTPServer
 from utils.dashboard_ui import DashboardLinkView, build_guild_join_embed, find_welcome_channel
+from utils.i18n import detect_guild_language
 
 load_dotenv()  
 
@@ -89,13 +90,19 @@ class PresenceBot(commands.Bot):
             members=guild.member_count,
             owner_id=guild.owner_id
         )
+        lang = detect_guild_language(guild)
+        if getattr(self, "db", None):
+            try:
+                await self.db.set_guild_language(guild.id, lang)
+            except Exception as e:
+                self.logger.error("GUILD_JOIN_LANG_FAIL", "Gagal menyimpan bahasa awal guild", e, guild_id=guild.id)
         channel = find_welcome_channel(guild)
         if channel is None:
             return
         try:
             await channel.send(
-                embed=build_guild_join_embed(guild),
-                view=DashboardLinkView(guild.id, label="Atur Jiromi di Web Dashboard"),
+                embed=build_guild_join_embed(guild, lang=lang),
+                view=DashboardLinkView(guild.id, lang=lang),
             )
         except discord.HTTPException as e:
             self.logger.error("GUILD_JOIN_WELCOME_FAIL", "Gagal mengirim pesan sambutan guild baru", e, guild_id=guild.id)

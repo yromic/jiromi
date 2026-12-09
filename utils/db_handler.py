@@ -90,6 +90,14 @@ async def migrate_v10_top_friends(conn):
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_u1 ON user_friendships(guild_id, user_id_1)")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_u2 ON user_friendships(guild_id, user_id_2)")
 
+async def migrate_v11_guild_language(conn):
+    """Migrasi V11: Menambah kolom language pada tabel guild_config."""
+    async with conn.execute("PRAGMA table_info(guild_config)") as cursor:
+        columns = [col[1] for col in await cursor.fetchall()]
+        if "language" not in columns:
+            print("🔄 Applying Migration V11: Add language to guild_config...")
+            await conn.execute("ALTER TABLE guild_config ADD COLUMN language TEXT NOT NULL DEFAULT 'id'")
+
 # Update Dictionary MIGRATIONS
 MIGRATIONS = {
     2: migrate_v2_weekly_chat_xp,
@@ -100,6 +108,7 @@ MIGRATIONS = {
     8: migrate_v8_repair_chat_events_column,
     9: migrate_v9_repair_weekly_recap_deliveries,
     10: migrate_v10_top_friends,
+    11: migrate_v11_guild_language,
 }
 
 async def init_db(logger=None):
@@ -442,6 +451,49 @@ class DatabaseHandler:
             }
             
         return config
+
+    async def get_guild_language(self, guild_id: int) -> str:
+        """Return guild language ('id' or 'en'), reading from _config_cache when available."""
+        if guild_id is None:
+            return "en"
+        if guild_id in self._config_cache:
+            cache = self._config_cache[guild_id]
+            if time.time() < cache['expires']:
+                data = cache['data']
+                if isinstance(data, dict):
+                    lang = data.get("language", "id")
+                else:
+                    lang = data["language"] if data and "language" in data.keys() else "id"
+                return lang if lang in ("id", "en") else "id"
+
+        config = await self.get_guild_config(guild_id)
+        if config:
+            lang = config.get("language", "id") if isinstance(config, dict) else (config["language"] if "language" in config.keys() else "id")
+            if lang in ("id", "en"):
+                return lang
+        return "id"
+
+    async def set_guild_language(self, guild_id: int, language: str):
+        """Validate ('id' or 'en'), store in guild_config, and refresh _config_cache."""
+        if language not in ("id", "en"):
+            raise ValueError("language must be 'id' or 'en'")
+        if not self._conn:
+            await self.connect()
+        async with self._write_lock:
+            await self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                await self._conn.execute(
+                    """INSERT INTO guild_config (guild_id, language) VALUES (?, ?)
+                       ON CONFLICT(guild_id) DO UPDATE SET language = excluded.language""",
+                    (guild_id, language),
+                )
+                await self._conn.commit()
+            except Exception as exc:
+                await self._conn.rollback()
+                self._log_db_failure("ERROR", "DB_WRITE_FAIL", "set_guild_language transaction", exc)
+                raise
+        self._invalidate_config_cache(guild_id)
+        await self.get_guild_config(guild_id)
 
     async def update_config(self, guild_id, announce_id, voice_xp, chat_xp):
         if voice_xp < 0 or chat_xp < 0:

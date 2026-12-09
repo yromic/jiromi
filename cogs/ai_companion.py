@@ -9,6 +9,7 @@ import discord
 from discord.ext import commands
 
 from services.ai_service import AIService
+from utils.i18n import get_context_language, t
 from utils.dynamic_reply import (
     get_profile,
     build_system_prompt,
@@ -98,7 +99,7 @@ Jika ditanya konteks chat, rangkum langsung apa yang sedang dibicarakan.
 Jawaban ringkas, padat, dan ramah.
 """.strip()
 
-    def check_cooldown(self, message: discord.Message) -> Optional[str]:
+    def check_cooldown(self, message: discord.Message, lang: str = "id") -> Optional[str]:
         """Memeriksa cooldown interaksi user dan channel."""
         now = datetime.now(timezone.utc).timestamp()
         guild_id = message.guild.id if message.guild else 0
@@ -109,9 +110,9 @@ Jawaban ringkas, padat, dan ramah.
         c_rem = self.channel_cooldown - (now - self.channel_last_req[chan_key])
 
         if u_rem > 0:
-            return f"Tunggu {u_rem:.1f} detik ya sebelum nanya lagi."
+            return t(lang, "common.ai_user_cooldown", seconds=f"{u_rem:.1f}")
         if c_rem > 0:
-            return f"Channel ini lagi cooldown. Tunggu {c_rem:.1f} detik."
+            return t(lang, "common.ai_channel_cooldown", seconds=f"{c_rem:.1f}")
 
         self.user_last_req[user_key] = now
         self.channel_last_req[chan_key] = now
@@ -174,7 +175,13 @@ Jawaban ringkas, padat, dan ramah.
 
                 if item.author.id == bot_id:
                     # Lewati pesan error atau cooldown lama milik bot
-                    if content.startswith("Tunggu ") or "Waduh, ada masalah" in content:
+                    if (
+                        content.startswith("Tunggu ")
+                        or "Waduh, ada masalah" in content
+                        or content.startswith("Please wait ")
+                        or "This channel is on cooldown" in content
+                        or "Sorry, I had trouble reaching the AI" in content
+                    ):
                         continue
                     turn_entry = {"role": "assistant", "text": content[:800]}
                 else:
@@ -273,9 +280,10 @@ Jawaban ringkas, padat, dan ramah.
             return
 
         # 3. Filter Mention Kosong & Filter Senyap Kode Game / IP Server
+        lang = await get_context_language(getattr(self.bot, "db", None), message.guild.id if message.guild else None)
         prompt = re.sub(rf"<@!?{bot_user.id}>", "", message.content).strip()
         if not prompt and not is_reply_to_bot:
-            await message.reply("Ya? Ada yang bisa kubantu?", mention_author=False)
+            await message.reply(t(lang, "common.ai_empty_mention"), mention_author=False)
             return
 
         # Abaikan secara senyap jika pesan hanya berupa kode kamar game (misal OM6Q81, 9GNQAR)
@@ -284,7 +292,7 @@ Jawaban ringkas, padat, dan ramah.
             return
 
         # 4. Periksa Cooldown
-        cooldown_msg = self.check_cooldown(message)
+        cooldown_msg = self.check_cooldown(message, lang=lang)
         if cooldown_msg:
             await message.reply(cooldown_msg, mention_author=False)
             return
@@ -387,7 +395,7 @@ Jawaban ringkas, padat, dan ramah.
                         embed = discord.Embed(color=discord.Color.dark_embed())
                         embed.set_image(url=image_meta["url"])
                         if image_meta.get("domain"):
-                            embed.set_footer(text=f"Sumber: {image_meta['domain']}")
+                            embed.set_footer(text=t(lang, "common.ai_source_footer", domain=image_meta['domain']))
 
                     chunks = split_discord_message(final_answer, limit=1900)
                     if chunks:
@@ -433,7 +441,7 @@ Jawaban ringkas, padat, dan ramah.
                         guild_id=message.guild.id if message.guild else None,
                         user_id=message.author.id
                     )
-                await message.reply("Waduh, ada masalah saat menghubungi AI. Coba lagi bentar ya.", mention_author=False)
+                await message.reply(t(lang, "common.ai_error"), mention_author=False)
 
 
 async def setup(bot: commands.Bot):
