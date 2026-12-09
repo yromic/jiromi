@@ -194,6 +194,20 @@ class TestI18nDatabaseAndHelpers(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(view_id.children[0].label, "Buka Web Dashboard")
             embed_en = build_guild_join_embed(guild, lang="en")
             self.assertIn("Thanks for inviting Jiromi", embed_en.title)
+            self.assertIn("AI Companion", embed_en.description)
+            self.assertIn("reply to Jiromi", embed_en.description)
+
+            embed_id = build_guild_join_embed(guild, lang="id")
+            self.assertIn("AI Companion", embed_id.description)
+            self.assertIn("reply", embed_id.description)
+
+            help_main_id = cog._get_embed("main", lang="id")
+            self.assertTrue(any("AI Companion" in f.name for f in help_main_id.fields))
+            help_main_en = cog._get_embed("main", lang="en")
+            self.assertTrue(any("AI Companion" in f.name for f in help_main_en.fields))
+            help_ai_en = cog._get_embed("ai", lang="en")
+            self.assertIn("AI Companion", help_ai_en.title)
+            self.assertIn("@Jiromi", help_ai_en.description)
 
             # Verify WeeklyStats runner-up embed in 'en'
             guild_mock = SimpleNamespace(id=guild.id, get_member=lambda uid: SimpleNamespace(display_name=f"M{uid}"))

@@ -28,7 +28,7 @@
   },
   "guild_join": {
     "title": "Hello! Thanks for inviting Jiromi",
-    "description": "Jiromi is ready to bring **{guild_name}** to life with community features:\n\n• **Welcome, Leave & Boost Banner** — Automatic greeting cards with dynamic designs.\n• **Leveling & Role Rewards** — Anti-farm chat & voice XP with automatic role rewards.\n• **Weekly Recap & Leaderboard** — Automated weekly activity summaries.\n\nAdmins can easily configure everything above from the Web Dashboard or `/setup`.",
+    "description": "Jiromi is ready to bring **{guild_name}** to life with community features:\n\n• **AI Companion (Chatbot)** — Mention `@Jiromi` to start chatting, then simply reply to Jiromi's message to continue the conversation.\n• **Welcome, Leave & Boost Banner** — Automatic greeting cards with dynamic designs.\n• **Leveling & Role Rewards** — Anti-farm chat & voice XP with automatic role rewards.\n• **Weekly Recap & Leaderboard** — Automated weekly activity summaries.\n\nAdmins can easily configure everything above from the Web Dashboard or `/setup`.",
     "footer": "Use /dashboard or /help to view the full guide."
   },
   "events": {
@@ -480,10 +480,16 @@
   },
   "help": {
     "footer": "Use /help with a topic to open another guide page.",
+    "ai_field_name": "AI Companion (Chatbot)",
+    "ai_field_value": "Start chatting by mentioning `@Jiromi`, then simply **reply** to Jiromi's message to continue the conversation.",
     "pages": {
       "main": {
         "title": "Jiromi Guide",
-        "description": "Choose a topic for your role.\n\n**Members**\n`/help topik:user` — XP rules\n`/help topik:profile` — profile, rank, level, titles, and leaderboard\n\n**Server administrators**\n`/help topik:setup` — getting started\n`/help topik:xp` — XP config, filters, rewards, and resets\n`/help topik:event` — Welcome, Leave, Ban, and Boost messages\n`/help topik:weekly` — weekly recap\n`/language` — change bot language for this server\n\n**Bot owner**\n`/help topik:owner` — recovery tools, backups, and guild list"
+        "description": "Choose a topic for your role.\n\n**Members**\n`/help topik:ai` — how to chat with AI Companion\n`/help topik:user` — XP rules\n`/help topik:profile` — profile, rank, level, titles, and leaderboard\n\n**Server administrators**\n`/help topik:setup` — getting started\n`/help topik:xp` — XP config, filters, rewards, and resets\n`/help topik:event` — Welcome, Leave, Ban, and Boost messages\n`/help topik:weekly` — weekly recap\n`/language` — change bot language for this server\n\n**Bot owner**\n`/help topik:owner` — recovery tools, backups, and guild list"
+      },
+      "ai": {
+        "title": "AI Companion (Chatbot)",
+        "description": "Members can chat directly with Jiromi in server channels.\n\n**How to use:**\n• Mention `@Jiromi` along with your message or question to start chatting.\n• To continue the conversation, simply **reply** to Jiromi's message (no need to mention again).\n• Jiromi reads recent channel context and can search for current information when needed."
       },
       "user": {
         "title": "XP Rules",

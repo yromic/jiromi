@@ -28,7 +28,7 @@
   },
   "guild_join": {
     "title": "Halo! Terima kasih sudah mengundang Jiromi",
-    "description": "Jiromi siap membantu meramaikan **{guild_name}** dengan fitur komunitas:\n\n• **Welcome, Leave & Boost Banner** — Kartu sambutan otomatis dengan desain dinamis.\n• **Leveling & Role Rewards** — XP chat & voice anti-farm dengan hadiah role otomatis.\n• **Weekly Recap & Leaderboard** — Ringkasan aktivitas mingguan otomatis.\n\nAdmin dapat mengatur semua fitur di atas dengan mudah melalui Web Dashboard atau `/setup`.",
+    "description": "Jiromi siap membantu meramaikan **{guild_name}** dengan fitur komunitas:\n\n• **AI Companion (Chatbot)** — Mention `@Jiromi` untuk mulai ngobrol, lalu cukup *reply* pesan balasan Jiromi untuk melanjutkan percakapan.\n• **Welcome, Leave & Boost Banner** — Kartu sambutan otomatis dengan desain dinamis.\n• **Leveling & Role Rewards** — XP chat & voice anti-farm dengan hadiah role otomatis.\n• **Weekly Recap & Leaderboard** — Ringkasan aktivitas mingguan otomatis.\n\nAdmin dapat mengatur semua fitur di atas dengan mudah melalui Web Dashboard atau `/setup`.",
     "footer": "Gunakan /dashboard atau /help untuk melihat panduan lengkap."
   },
   "events": {
@@ -480,10 +480,16 @@
   },
   "help": {
     "footer": "Gunakan /help dengan pilihan topik untuk membuka halaman lain.",
+    "ai_field_name": "AI Companion (Chatbot)",
+    "ai_field_value": "Mulai ngobrol dengan me-mention `@Jiromi`, lalu cukup **reply** pesan balasan Jiromi untuk melanjutkan percakapan.",
     "pages": {
       "main": {
         "title": "Panduan Jiromi",
-        "description": "Pilih topik sesuai peranmu.\n\n**Member**\n`/help topik:user` — aturan XP\n`/help topik:profile` — profil, rank, level, title, dan leaderboard\n\n**Administrator server**\n`/help topik:setup` — mulai konfigurasi\n`/help topik:xp` — konfigurasi XP, filter, reward, dan reset\n`/help topik:event` — pesan Welcome, Leave, Ban, dan Boost\n`/help topik:weekly` — rekap mingguan\n`/language` — ubah bahasa bot di server\n\n**Owner bot**\n`/help topik:owner` — alat pemulihan, backup, dan daftar guild"
+        "description": "Pilih topik sesuai peranmu.\n\n**Member**\n`/help topik:ai` — cara ngobrol dengan AI Companion\n`/help topik:user` — aturan XP\n`/help topik:profile` — profil, rank, level, title, dan leaderboard\n\n**Administrator server**\n`/help topik:setup` — mulai konfigurasi\n`/help topik:xp` — konfigurasi XP, filter, reward, dan reset\n`/help topik:event` — pesan Welcome, Leave, Ban, dan Boost\n`/help topik:weekly` — rekap mingguan\n`/language` — ubah bahasa bot di server\n\n**Owner bot**\n`/help topik:owner` — alat pemulihan, backup, dan daftar guild"
+      },
+      "ai": {
+        "title": "AI Companion (Chatbot)",
+        "description": "Member bisa mengobrol langsung dengan Jiromi di channel server.\n\n**Cara menggunakan:**\n• Mention `@Jiromi` beserta pesan atau pertanyaanmu untuk memulai obrolan.\n• Untuk melanjutkan percakapan, cukup **reply** pesan balasan Jiromi (tidak perlu mention ulang).\n• Jiromi membaca konteks obrolan terbaru di channel dan dapat mencari informasi terkini bila diperlukan."
       },
       "user": {
         "title": "Aturan XP",

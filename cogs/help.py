@@ -15,10 +15,16 @@ class HelpSystem(commands.Cog):
     def _get_embed(self, topic: str, lang: str = "id") -> discord.Embed:
         """Return the concise command guide for the selected help topic."""
         embed = discord.Embed(color=discord.Color.blue())
-        valid_topics = {"main", "user", "profile", "setup", "xp", "event", "placeholders", "weekly", "owner"}
+        valid_topics = {"main", "ai", "user", "profile", "setup", "xp", "event", "placeholders", "weekly", "owner"}
         resolved_topic = topic if topic in valid_topics else "main"
         embed.title = t(lang, f"help.pages.{resolved_topic}.title")
         embed.description = t(lang, f"help.pages.{resolved_topic}.description")
+        if resolved_topic == "main":
+            embed.add_field(
+                name=t(lang, "help.ai_field_name"),
+                value=t(lang, "help.ai_field_value"),
+                inline=False,
+            )
         embed.set_footer(text=t(lang, "help.footer"))
         return embed
 
@@ -26,6 +32,7 @@ class HelpSystem(commands.Cog):
     @app_commands.describe(topik="Select a guide section / Pilih bagian panduan.")
     @app_commands.choices(topik=[
         app_commands.Choice(name="Panduan utama / Main guide", value="main"),
+        app_commands.Choice(name="AI Companion (Chatbot)", value="ai"),
         app_commands.Choice(name="Aturan XP / XP rules", value="user"),
         app_commands.Choice(name="Perintah member / Member commands", value="profile"),
         app_commands.Choice(name="Mulai konfigurasi / Getting started", value="setup"),
